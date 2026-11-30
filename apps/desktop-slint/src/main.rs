@@ -102,12 +102,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initial Entitlement Check
     let (license_active, badge_text) = license_mgr.verify_offline();
     app.set_license_is_active(license_active);
-    app.set_license_badge_text(badge_text.into());
-    if license_active {
-        app.set_status_message("Air-gapped production license active. Ready.".into());
-    } else {
-        app.set_status_message("Running in 14-day evaluation mode.".into());
-    }
+    app.set_license_badge_text(badge_text.clone().into());
+    app.set_status_message(badge_text.into());
 
     // Add Files Callback
     let app_weak = app.as_weak();
@@ -263,9 +259,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.set_license_is_active(active);
         app.set_license_badge_text(msg.clone().into());
         if active {
-            app.set_status_message(format!("License status: {msg}. Local check only.").into());
+            app.set_status_message(msg.into());
         } else {
-            app.set_activation_feedback("Enter the offline key. The check runs on this computer.".into());
+            app.set_activation_feedback("Enter the license key for this computer.".into());
             app.set_show_activation_modal(true);
         }
     });
@@ -281,12 +277,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(msg) => {
                 app.set_license_is_active(true);
                 app.set_license_badge_text(msg.clone().into());
-                app.set_status_message(format!("License status: {msg}. Local check only.").into());
+                app.set_status_message(msg.clone().into());
                 app.set_activation_feedback(msg.into());
                 app.set_show_activation_modal(false);
             }
             Err(err) => {
                 app.set_license_is_active(false);
+                app.set_license_badge_text(err.clone().into());
                 app.set_activation_feedback(err.clone().into());
                 app.set_status_message(err.into());
             }

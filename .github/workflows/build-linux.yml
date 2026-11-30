@@ -60,7 +60,7 @@ jobs:
             [ "$CHANNEL_SUFFIX" = "-$TAG" ] && CHANNEL_SUFFIX=""
           else
             APP_VERSION="1.0.0"
-            CHANNEL_SUFFIX="-beta1"
+            CHANNEL_SUFFIX=""
           fi
           echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
           echo "channel=$CHANNEL_SUFFIX" >> "$GITHUB_OUTPUT"
@@ -103,8 +103,12 @@ jobs:
           cp -r "dist/Access_Paralegal_Multitool" "$STAGE/"
           tar -czf "dist/$TARBALL" -C "$STAGE" .
           echo "tarball_path=dist/$TARBALL" >> "$GITHUB_ENV"
-          sha256sum "dist/$TARBALL" | awk '{print $1}' > "dist/$TARBALL.sha256"
-          echo "SHA-256: $(cat dist/$TARBALL.sha256)"
+          (
+            cd dist
+            # lowercase digest, two spaces, basename only, LF, no BOM
+            sha256sum "$TARBALL" | awk '{printf "%s  %s\n", tolower($1), $2}' > "$TARBALL.sha256"
+          )
+          echo "SHA-256: $(cat "dist/$TARBALL.sha256")"
 
       - name: Upload tarball artifact
         uses: actions/upload-artifact@v4
@@ -132,14 +136,26 @@ jobs:
               aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
               aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
           )
-          tarball = f"dist/{os.environ['TARBALL']}"
+          tarball_basename = os.path.basename(os.environ["TARBALL"])
+          tarball = f"dist/{tarball_basename}"
+          tarball_key = f"ap-multitool/linux/{tarball_basename}"
           s3.upload_file(
               tarball,
               "aps-downloads",
-              "ap-multitool/linux/APMultitool-linux-beta.tar.gz",
+              tarball_key,
               ExtraArgs={"ContentType": "application/gzip"},
           )
-          print(f"✅ Uploaded {tarball} → ap-multitool/linux/APMultitool-linux-beta.tar.gz")
+          print(f"✅ Uploaded {tarball} → {tarball_key}")
+          sha_path = f"{tarball}.sha256"
+          if os.path.isfile(sha_path):
+              sha_key = f"ap-multitool/linux/{tarball_basename}.sha256"
+              s3.upload_file(
+                  sha_path,
+                  "aps-downloads",
+                  sha_key,
+                  ExtraArgs={"ContentType": "text/plain; charset=utf-8"},
+              )
+              print(f"✅ Uploaded {sha_path} → {sha_key}")
           PYEOF
 
       - name: Attach tarball to GitHub Release

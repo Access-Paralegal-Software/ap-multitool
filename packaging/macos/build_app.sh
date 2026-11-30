@@ -21,7 +21,8 @@
 set -euo pipefail
 
 APP_VERSION="${1:-1.0.0}"
-RELEASE_CHANNEL="${2:--alpha1}"
+# Keep an explicit empty channel. ${2:-default} would replace "" with -alpha1.
+RELEASE_CHANNEL="${2--alpha1}"
 SIGN_IDENTITY="${3:-}"        # "Developer ID Application: <Org> (<TeamID>)"
 TEAM_ID="${4:-}"              # 10-character Apple Team ID
 APPLE_ID="${5:-}"             # Apple Developer account email

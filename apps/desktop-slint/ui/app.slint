@@ -36,7 +36,7 @@ export component AppWindow inherits Window {
     in-out property <string> selected-pleading-preset: "California Rule 2.111 (28-Line Pleading)";
 
     in-out property <string> status-message: "Engine ready. Add discovery documents to begin.";
-    in-out property <string> license-badge-text: "14-day evaluation active";
+    in-out property <string> license-badge-text: "No license key on this computer.";
     in-out property <bool> license-is-active: false;
     in-out property <bool> show-activation-modal: false;
     in-out property <string> activation-key-input: "";
@@ -765,7 +765,7 @@ export component AppWindow inherits Window {
 
                 HorizontalLayout {
                     Text {
-                        text: "Offline license";
+                        text: "License key";
                         font-size: 16px;
                         font-weight: 800;
                         color: #ffffff;
@@ -792,7 +792,7 @@ export component AppWindow inherits Window {
                 Rectangle { height: 1px; background: #1f2b3e; }
 
                 Text {
-                    text: "Paste the license key for this workstation. The check runs on this computer. Document processing stays on local files.";
+                    text: "Paste the license key for this computer. The check runs on this computer. Files stay on this computer.";
                     color: #cbd5e1;
                     font-size: 12px;
                     wrap: word-wrap;

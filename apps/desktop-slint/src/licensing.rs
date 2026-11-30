@@ -2,11 +2,15 @@
 use std::path::PathBuf;
 
 use chrono::{NaiveDate, Utc};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const LOCAL_PEPPER: &str = "APM_OFFLINE_SECRET_SALT_2026";
-const SIGNING_SECRET: &[u8] = b"AP_MULTITOOL_OFFLINE_SECRET_2026_PROD";
+const ED25519_PUBLIC_KEY: [u8; 32] = [
+    137, 56, 131, 15, 48, 55, 233, 162, 240, 71, 214, 181, 73, 48, 237, 252, 216, 56, 131, 141,
+    97, 67, 201, 173, 168, 24, 177, 47, 170, 136, 133, 220,
+];
 const FOUNDER_PASS_URL: &str = "https://buy.stripe.com/eVqfZj0mc0Owb0Ch178Vi00";
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -55,22 +59,22 @@ impl LicenseManager {
 
     pub fn verify_offline(&self) -> (bool, String) {
         if !self.cache_path.exists() {
-            return (false, "14-day evaluation active".to_string());
+            return (false, "No license key on this computer.".to_string());
         }
 
         let content = match fs::read_to_string(&self.cache_path) {
             Ok(c) => c,
-            Err(_) => return (false, "Evaluation mode".to_string()),
+            Err(_) => return (false, "License file could not be read.".to_string()),
         };
 
         let cache: LicenseCache = match serde_json::from_str(&content) {
             Ok(c) => c,
-            Err(_) => return (false, "Evaluation mode".to_string()),
+            Err(_) => return (false, "License file could not be read.".to_string()),
         };
 
         let expected_sig = Self::compute_signature(&cache.key, &cache.cached_at);
         if expected_sig != cache.signature {
-            return (false, "Invalid license signature".to_string());
+            return (false, "License file was changed.".to_string());
         }
 
         match validate_offline_key(&cache.key) {
@@ -104,41 +108,36 @@ impl LicenseManager {
 pub fn validate_offline_key(key: &str) -> Result<OfflineKeyClaims, String> {
     let compact = normalize_key_text(key);
     if compact.len() < 16 {
-        return Err("Offline license key is not valid".to_string());
+        return Err("License key is not valid.".to_string());
     }
 
-    let decoded = decode_base32(&compact).map_err(|_| "Offline license key is not valid".to_string())?;
+    let decoded = decode_base32(&compact).map_err(|_| "License key is not valid.".to_string())?;
     let dot = decoded
         .iter()
         .position(|byte| *byte == b'.')
-        .ok_or_else(|| "Offline license key is not valid".to_string())?;
+        .ok_or_else(|| "License key is not valid.".to_string())?;
     let payload = &decoded[..dot];
     let sig = &decoded[dot + 1..];
-    if sig.len() != 8 {
-        return Err("Offline license key is not valid".to_string());
-    }
-
-    let full = hmac_sha256(SIGNING_SECRET, payload);
-    if !constant_eq(&full[..8], sig) {
-        return Err("Offline license key is not valid".to_string());
+    if sig.len() != 64 || !verify_ed25519(payload, sig) {
+        return Err("License key is not valid.".to_string());
     }
 
     let parsed: KeyPayload = serde_json::from_slice(payload)
-        .map_err(|_| "Offline license key is not valid".to_string())?;
+        .map_err(|_| "License key is not valid.".to_string())?;
     if parsed.v != 1 {
-        return Err("Offline license key is not valid".to_string());
+        return Err("License key is not valid.".to_string());
     }
     if !matches!(parsed.key_type.as_str(), "trial" | "founder" | "commercial") {
-        return Err("Offline license key is not valid".to_string());
+        return Err("License key is not valid.".to_string());
     }
     if parsed.seat.is_empty() || parsed.seat.len() > 64 || !seat_chars_ok(&parsed.seat) {
-        return Err("Offline license key is not valid".to_string());
+        return Err("License key is not valid.".to_string());
     }
 
     let expires_on = NaiveDate::parse_from_str(&parsed.exp, "%Y-%m-%d")
-        .map_err(|_| "Offline license key is not valid".to_string())?;
+        .map_err(|_| "License key is not valid.".to_string())?;
     if Utc::now().date_naive() > expires_on {
-        return Err("Offline license key expired".to_string());
+        return Err("License key expired.".to_string());
     }
 
     Ok(OfflineKeyClaims {
@@ -150,9 +149,9 @@ pub fn validate_offline_key(key: &str) -> Result<OfflineKeyClaims, String> {
 
 fn badge_for(claims: &OfflineKeyClaims) -> String {
     match claims.key_type.as_str() {
-        "trial" => "Evaluation key active".to_string(),
-        "founder" => "Founder license active".to_string(),
-        _ => "Offline license active".to_string(),
+        "trial" => "Evaluation license active.".to_string(),
+        "founder" => "Founder license active.".to_string(),
+        _ => "License active.".to_string(),
     }
 }
 
@@ -168,48 +167,14 @@ fn seat_chars_ok(seat: &str) -> bool {
         .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
 }
 
-fn constant_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
+fn verify_ed25519(message: &[u8], signature: &[u8]) -> bool {
+    let Ok(signature) = Signature::from_slice(signature) else {
         return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut keyed = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let mut hasher = Sha256::new();
-        hasher.update(key);
-        keyed[..32].copy_from_slice(&hasher.finalize());
-    } else {
-        keyed[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0u8; BLOCK];
-    let mut opad = [0u8; BLOCK];
-    for i in 0..BLOCK {
-        ipad[i] = keyed[i] ^ 0x36;
-        opad[i] = keyed[i] ^ 0x5c;
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let outer_hash = outer.finalize();
-
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&outer_hash);
-    out
+    };
+    let Ok(public_key) = VerifyingKey::from_bytes(&ED25519_PUBLIC_KEY) else {
+        return false;
+    };
+    public_key.verify(message, &signature).is_ok()
 }
 
 fn decode_base32(input: &str) -> Result<Vec<u8>, ()> {
@@ -248,8 +213,8 @@ fn base32_value(ch: char) -> Option<u8> {
 mod tests {
     use super::*;
 
-    const VALID_KEY: &str = "PMRGK-6DQEI-5CEMR-QGI3S-2MJRF-UYDCI-RMEJU-WC5BC-HIRDE-MBSGY-WTCMJ-NGAYS-ELBCO-NSWC5-BCHIR-ECTCQ-JBAS2-MBREI-WCE5D-ZOBSS-EORCO-RZGSY-LMEIW-CE5RC-HIYX2-LV6UN-6GBQY-UEAOQ";
-    const EXPIRED_KEY: &str = "PMRGK-6DQEI-5CEMR-QGIYC-2MBRF-UYDCI-RMEJU-WC5BC-HIRDE-MBSGY-WTCMJ-NGAYS-ELBCO-NSWC5-BCHIR-ECTCQ-JBAS2-MBREI-WCE5D-ZOBSS-EORCO-RZGSY-LMEIW-CE5RC-HIYX2-LUFNL-KQ6OE-7WBTQ";
+    const VALID_KEY: &str = "PMRGK-6DQEI-5CEMR-QGI3S-2MJRF-UYDCI-RMEJU-WC5BC-HIRDE-MBSGY-WTCMJ-NGAYS-ELBCO-NSWC5-BCHIR-ECTCQ-JBAS2-MBREI-WCE5D-ZOBSS-EORCO-RZGSY-LMEIW-CE5RC-HIYX2-LUJ2E-PZ5O3-VFVKT-GKYXW-4D322-52S7T-QC3VD-KSEDV-PNNFQ-KPBPC-WCFN2-OA5AL-ZDGY2-YAW7J-PZ2AY-F2JFY-JSPXU-DIISX-YDWZX-PC2UW-ZBQY";
+    const EXPIRED_KEY: &str = "PMRGK-6DQEI-5CEMR-QGIYC-2MBRF-UYDCI-RMEJU-WC5BC-HIRDE-MBRHE-WTCMR-NGAYS-ELBCO-NSWC5-BCHIR-ECTCQ-JBAS2-MBREI-WCE5D-ZOBSS-EORCO-RZGSY-LMEIW-CE5RC-HIYX2-LX37K-HDZOM-3OY7Y-K2GAA-BJPHR-CG2BX-D7DGY-A5X43-DT6EY-JJZA5-OJG3F-GOCCJ-EO5BR-NY4SI-LCYDF-CVJ6H-E2QWE-KEYN2-L5XYI-DI4YJ-3EAY";
 
     #[test]
     fn accepts_signed_unexpired_eval_key() {
@@ -262,17 +227,17 @@ mod tests {
     #[test]
     fn rejects_expired_and_tampered_keys() {
         let err = validate_offline_key(EXPIRED_KEY).unwrap_err();
-        assert_eq!(err, "Offline license key expired");
+        assert_eq!(err, "License key expired.");
 
         let mut tampered = VALID_KEY.to_string();
-        tampered.replace_range(0..1, "A");
+        tampered.replace_range(10..11, "A");
         assert_eq!(
             validate_offline_key(&tampered).unwrap_err(),
-            "Offline license key is not valid"
+            "License key is not valid."
         );
         assert_eq!(
             validate_offline_key("APM-2026-BATE-FOUNDER-PASS").unwrap_err(),
-            "Offline license key is not valid"
+            "License key is not valid."
         );
     }
 
@@ -285,10 +250,10 @@ mod tests {
         ));
         let mgr = LicenseManager::with_cache(path.clone());
         let badge = mgr.activate_offline_key(VALID_KEY).expect("activate");
-        assert_eq!(badge, "Evaluation key active");
+        assert_eq!(badge, "Evaluation license active.");
         let (active, text) = mgr.verify_offline();
         assert!(active);
-        assert_eq!(text, "Evaluation key active");
+        assert_eq!(text, "Evaluation license active.");
 
         let mut cache: LicenseCache =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -296,7 +261,7 @@ mod tests {
         fs::write(&path, serde_json::to_string(&cache).unwrap()).unwrap();
         let (active, text) = mgr.verify_offline();
         assert!(!active);
-        assert_eq!(text, "Invalid license signature");
+        assert_eq!(text, "License file was changed.");
         let _ = fs::remove_file(path);
     }
 }

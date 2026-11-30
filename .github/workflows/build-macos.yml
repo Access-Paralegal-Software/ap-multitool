@@ -44,7 +44,7 @@ jobs:
             [ "$CHANNEL_SUFFIX" = "-$TAG" ] && CHANNEL_SUFFIX=""  # no dash found
           else
             APP_VERSION="1.0.0"
-            CHANNEL_SUFFIX="-beta1"
+            CHANNEL_SUFFIX=""
           fi
           echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
           echo "channel=$CHANNEL_SUFFIX" >> "$GITHUB_OUTPUT"
@@ -72,11 +72,20 @@ jobs:
           echo "path=$DMG" >> "$GITHUB_OUTPUT"
           echo "name=$(basename $DMG)" >> "$GITHUB_OUTPUT"
 
+      - name: Write DMG SHA-256
+        run: |
+          cd dist
+          NAME="${{ steps.dmg.outputs.name }}"
+          # lowercase digest, two spaces, basename only, LF, no BOM
+          shasum -a 256 "$NAME" | awk '{printf "%s  %s\n", tolower($1), $2}' > "$NAME.sha256"
+
       - name: Upload DMG artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.dmg.outputs.name }}
-          path: ${{ steps.dmg.outputs.path }}
+          path: |
+            ${{ steps.dmg.outputs.path }}
+            dist/${{ steps.dmg.outputs.name }}.sha256
           retention-days: 30
 
       - name: Upload to Cloudflare R2
@@ -97,13 +106,25 @@ jobs:
               aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
           )
           dmg = os.environ["DMG_PATH"]
+          dmg_basename = os.path.basename(dmg)
+          dmg_key = f"ap-multitool/macos/{dmg_basename}"
           s3.upload_file(
               dmg,
               "aps-downloads",
-              "ap-multitool/macos/APMultitool-macos-beta.dmg",
+              dmg_key,
               ExtraArgs={"ContentType": "application/octet-stream"},
           )
-          print(f"✅ Uploaded {dmg} → ap-multitool/macos/APMultitool-macos-beta.dmg")
+          print(f"✅ Uploaded {dmg} → {dmg_key}")
+          sha_path = f"{dmg}.sha256"
+          if os.path.isfile(sha_path):
+              sha_key = f"ap-multitool/macos/{dmg_basename}.sha256"
+              s3.upload_file(
+                  sha_path,
+                  "aps-downloads",
+                  sha_key,
+                  ExtraArgs={"ContentType": "text/plain; charset=utf-8"},
+              )
+              print(f"✅ Uploaded {sha_path} → {sha_key}")
           PYEOF
 
       - name: Attach DMG to GitHub Release
@@ -113,4 +134,5 @@ jobs:
         run: |
           gh release upload "${{ github.ref_name }}" \
             "${{ steps.dmg.outputs.path }}" \
+            "dist/${{ steps.dmg.outputs.name }}.sha256" \
             --clobber

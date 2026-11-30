@@ -6,7 +6,7 @@ Write-Host "  APMultitool Windows Build Automation Pipeline" -ForegroundColor Cy
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 # 1. Check dependencies
-Write-Host "[1/4] Checking Python environment & PyInstaller..." -ForegroundColor Yellow
+Write-Host "[1/5] Checking Python environment & PyInstaller..." -ForegroundColor Yellow
 $usePythonModule = $false
 $pyinstallerCheck = Get-Command pyinstaller -ErrorAction SilentlyContinue
 if (-not $pyinstallerCheck) {
@@ -22,7 +22,7 @@ if (-not $pyinstallerCheck) {
 }
 
 # 2. Clean build and dist caches
-Write-Host "[2/4] Cleaning previous build caches..." -ForegroundColor Yellow
+Write-Host "[2/5] Cleaning previous build caches..." -ForegroundColor Yellow
 if (Test-Path -Path "build") {
     Remove-Item -Path "build" -Recurse -Force
 }
@@ -32,7 +32,7 @@ if (Test-Path -Path "dist") {
 Write-Host "Build directories cleaned successfully." -ForegroundColor Green
 
 # 3. Compile binaries using the spec file
-Write-Host "[3/4] Running PyInstaller compilation..." -ForegroundColor Yellow
+Write-Host "[3/5] Running PyInstaller compilation..." -ForegroundColor Yellow
 if ($usePythonModule) {
     & python -m PyInstaller apps/desktop/ap_multitool.spec --noconfirm
 } else {
@@ -47,7 +47,7 @@ if ($LASTEXITCODE -eq 0) {
 }
 
 # 4. Verify outputs
-Write-Host "[4/4] Verifying build outputs..." -ForegroundColor Yellow
+Write-Host "[4/5] Verifying build outputs..." -ForegroundColor Yellow
 $guiExe = "dist/Access_Paralegal_Multitool.exe"
 $cliExe = "dist/apmultitool.exe"
 
@@ -63,6 +63,28 @@ if (Test-Path -Path $cliExe) {
     Write-Host "✅ Created CLI Executable: $cliExe" -ForegroundColor Green
 } else {
     Write-Host "❌ CLI Executable Missing: $cliExe" -ForegroundColor Red
+    $allPassed = $false
+}
+
+# 5. Checksums for the native Windows x64 release executable.
+# Lines are "<sha256>  <filename>" in lowercase UTF-8 without BOM.
+# The filename is the basename only, never a drive path.
+Write-Host "[5/5] Writing SHA-256 checksums..." -ForegroundColor Yellow
+$releaseFileName = "ap-multitool-v1.0.1-windows-x64.exe"
+$releaseExe = Join-Path -Path "dist" -ChildPath $releaseFileName
+$slintRelease = Join-Path -Path "apps\desktop-slint\target\release" -ChildPath "ap-desktop-slint.exe"
+if (-not (Test-Path -LiteralPath $releaseExe) -and (Test-Path -LiteralPath $slintRelease)) {
+    Copy-Item -LiteralPath $slintRelease -Destination $releaseExe
+}
+if (Test-Path -LiteralPath $releaseExe) {
+    $sha256 = (Get-FileHash -LiteralPath $releaseExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $checksumLine = "$sha256  $releaseFileName`n"
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText((Join-Path -Path "dist" -ChildPath "$releaseFileName.sha256"), $checksumLine, $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path -Path "dist" -ChildPath "SHA256SUMS.txt"), $checksumLine, $utf8NoBom)
+    Write-Host "Wrote dist\$releaseFileName.sha256 and dist\SHA256SUMS.txt" -ForegroundColor Green
+} else {
+    Write-Host "Windows x64 executable missing: dist\$releaseFileName" -ForegroundColor Red
     $allPassed = $false
 }
 
