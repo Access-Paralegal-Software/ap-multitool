@@ -20,7 +20,7 @@
 
 set -euo pipefail
 
-APP_VERSION="${1:-1.0.0}"
+APP_VERSION="${1:-1.0.1}"
 # Keep an explicit empty channel. ${2:-default} would replace "" with -alpha1.
 RELEASE_CHANNEL="${2--alpha1}"
 SIGN_IDENTITY="${3:-}"        # "Developer ID Application: <Org> (<TeamID>)"

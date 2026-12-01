@@ -1,5 +1,9 @@
 # build_windows.ps1 — Windows PyInstaller build automation script for APMultitool
-# Run this from the repository root: powershell -File scripts/build_windows.ps1
+# Run this from the repository root: powershell -File scripts/build_windows.ps1 [-Version 1.0.1]
+
+param(
+    [string]$Version = "1.0.1"
+)
 
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host "  APMultitool Windows Build Automation Pipeline" -ForegroundColor Cyan
@@ -70,7 +74,7 @@ if (Test-Path -Path $cliExe) {
 # Lines are "<sha256>  <filename>" in lowercase UTF-8 without BOM.
 # The filename is the basename only, never a drive path.
 Write-Host "[5/5] Writing SHA-256 checksums..." -ForegroundColor Yellow
-$releaseFileName = "ap-multitool-v1.0.1-windows-x64.exe"
+$releaseFileName = "ap-multitool-v${Version}-windows-x64.exe"
 $releaseExe = Join-Path -Path "dist" -ChildPath $releaseFileName
 $slintRelease = Join-Path -Path "apps\desktop-slint\target\release" -ChildPath "ap-desktop-slint.exe"
 if (-not (Test-Path -LiteralPath $releaseExe) -and (Test-Path -LiteralPath $slintRelease)) {

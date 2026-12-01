@@ -295,7 +295,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     #[cfg(target_os = "windows")]
-    center_window_on_primary_monitor("Access Paralegal // Legal Desktop Workstation v1.0");
+    center_window_on_primary_monitor("Access Paralegal // Legal Desktop Workstation v1.0.1");
 
     app.run()?;
     Ok(())
