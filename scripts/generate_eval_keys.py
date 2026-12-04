@@ -1,3 +1,9 @@
+"""Issue v1.0.1 offline evaluation keys.
+
+This script signs with Ed25519. The shipped v1.0.0 script on master signs with HMAC-SHA256 and keeps the first 8 bytes of that tag.
+Author: Alan Woodyard.
+"""
+
 import json
 import base64
 import binascii

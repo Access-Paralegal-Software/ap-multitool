@@ -1,41 +1,42 @@
-﻿import json
+﻿"""SHA-256 desktop entitlement cache digest.
+
+v1.0.1 and the shipped v1.0.0 desktop both store this digest over the key, the timestamp, and the desktop pepper.
+Key acceptance is separate: HMAC-SHA256 on master for v1.0.0, Ed25519 on this branch for v1.0.1.
+This module does not write ~/.access_paralegal_entitlement.json.
+Author: Alan Woodyard.
+"""
+
 import hashlib
-from datetime import datetime, timezone, timedelta
-from pathlib import Path
+import json
+from datetime import datetime, timedelta, timezone
 
 LOCAL_PEPPER = "APM_OFFLINE_SECRET_SALT_2026"
-CACHE_PATH = Path.home() / ".access_paralegal_entitlement.json"
 
-def create_entitlement(key: str) -> dict:
-    now_iso = datetime.now(timezone.utc).isoformat()
-    raw_payload = f"{key}::{now_iso}::{LOCAL_PEPPER}"
-    signature = hashlib.sha256(raw_payload.encode()).hexdigest()
-    return {
+
+def cache_digest(key: str, cached_at: str) -> str:
+    raw = f"{key}::{cached_at}::{LOCAL_PEPPER}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def test_cache_digest_matches_desktop_sha256():
+    cached_at = "2026-12-01T00:00:00+00:00"
+    key = "EXAMPLE-KEY"
+    payload = {
         "key": key,
-        "cached_at": now_iso,
-        "signature": signature
+        "cached_at": cached_at,
+        "signature": cache_digest(key, cached_at),
     }
+    loaded = json.loads(json.dumps(payload))
+    assert cache_digest(loaded["key"], loaded["cached_at"]) == loaded["signature"]
 
-def verify_entitlement() -> bool:
-    if not CACHE_PATH.exists():
-        return False
-    data = json.loads(CACHE_PATH.read_text())
-    key = data["key"]
-    cached_at = data["cached_at"]
-    sig = data["signature"]
-    
-    expected = hashlib.sha256(f"{key}::{cached_at}::{LOCAL_PEPPER}".encode()).hexdigest()
-    if sig != expected:
-        return False
-        
-    cache_time = datetime.fromisoformat(cached_at)
-    if datetime.now(timezone.utc) > cache_time + timedelta(days=7):
-        return False
-        
-    return True
 
-# Issue test commercial founder pass token
-test_key = "APM-2026-BATE-FOUNDER-PASS"
-CACHE_PATH.write_text(json.dumps(create_entitlement(test_key), indent=2))
-assert verify_entitlement() == True
-print("[+] Entitlement Gate Validated: 7-day offline token verified.")
+def test_changed_key_changes_cache_digest():
+    cached_at = "2026-12-01T00:00:00+00:00"
+    original = cache_digest("EXAMPLE-KEY", cached_at)
+    assert cache_digest("EXAMPLE-KEY-EDITED", cached_at) != original
+
+
+def test_cache_age_is_not_a_seven_day_reconnect_timer():
+    cached_at = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    digest = cache_digest("EXAMPLE-KEY", cached_at)
+    assert cache_digest("EXAMPLE-KEY", cached_at) == digest

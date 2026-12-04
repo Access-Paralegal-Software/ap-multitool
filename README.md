@@ -56,7 +56,15 @@ The Loft is archived and is not the live Bates engine. Queue ordering and audit-
 
 Author: [Alan Woodyard](https://alanwoodyard.com). Copyright 2026 Alan Woodyard / Access Paralegal Software. All Rights Reserved. The license text is [`LICENSE`](./LICENSE).
 
-AP-Multitool v1.0.1 is a local document preparation utility. It makes no claim of e-discovery certification or court approval. v1.0.0 custody records and the local evaluation walkthrough remain in [`RELEASE_VERIFICATION.md`](./RELEASE_VERIFICATION.md).
+AP-Multitool is a local document preparation utility. It makes no claim of e-discovery certification or court approval.
+
+### Shipped v1.0.0
+
+The shipped release is v1.0.0 on `master`. That desktop build checks a Base32 key. Decoded bytes are a UTF-8 JSON payload, a `.` byte, and the first 8 bytes of an HMAC-SHA256 tag. On `master`, `scripts/generate_eval_keys.py` issues those keys. Activation stores a local SHA-256 over the key, the timestamp, and the desktop pepper at `~/.access_paralegal_entitlement.json`. Sizes and digests for the shipped Windows x64 workstation, CLI, and zip are in [`RELEASE_VERIFICATION.md`](./RELEASE_VERIFICATION.md).
+
+### v1.0.1 on this branch
+
+This branch is v1.0.1 Ed25519 work. It is not the shipped v1.0.0 release. The desktop check on this branch verifies a 64-byte Ed25519 signature. The sections below describe this branch only.
 
 ### Ed25519 licensing (v1.0.1)
 
@@ -68,7 +76,7 @@ The desktop workstation checks license keys offline with Ed25519. The 32-byte pu
 
 Do not commit the seed, printed keys, or any private key file.
 
-A key is Base32 text. Decoded bytes are a UTF-8 JSON payload, a `.` byte, and a 64-byte Ed25519 signature. Payload fields are `v` (must be 1), `type` (`trial`, `founder`, or `commercial`), `seat`, `iat`, and `exp`. The checker ignores spaces and hyphens. A key past its `exp` date is rejected.
+A key is Base32 text. Decoded bytes are a UTF-8 JSON payload, a `.` byte, and a 64-byte Ed25519 signature. Issued payload fields are `v`, `type`, `seat`, `iat`, and `exp`. The checker requires `v` to be 1, `type` to be `trial`, `founder`, or `commercial`, a seat of 1 to 64 characters, and an `exp` date. It does not read `iat`. The checker ignores spaces and hyphens, then compares uppercase text. A key past its `exp` date is rejected. The `exp` date itself still verifies.
 
 Activation writes `~/.access_paralegal_entitlement.json`. Later checks recompute a local SHA-256 over the stored key, the timestamp, and the compiled desktop pepper. That check does not open a socket. The purchase page opens only when the operator clicks it.
 
