@@ -1,4 +1,4 @@
-﻿use std::fs;
+use std::fs;
 use std::path::PathBuf;
 
 use chrono::{NaiveDate, Utc};
@@ -8,10 +8,22 @@ use sha2::{Digest, Sha256};
 
 const LOCAL_PEPPER: &str = "APM_OFFLINE_SECRET_SALT_2026";
 const ED25519_PUBLIC_KEY: [u8; 32] = [
-    137, 56, 131, 15, 48, 55, 233, 162, 240, 71, 214, 181, 73, 48, 237, 252, 216, 56, 131, 141,
-    97, 67, 201, 173, 168, 24, 177, 47, 170, 136, 133, 220,
+    137, 56, 131, 15, 48, 55, 233, 162, 240, 71, 214, 181, 73, 48, 237, 252, 216, 56, 131, 141, 97,
+    67, 201, 173, 168, 24, 177, 47, 170, 136, 133, 220,
 ];
 const FOUNDER_PASS_URL: &str = "https://buy.stripe.com/eVqfZj0mc0Owb0Ch178Vi00";
+
+pub const MODULE_METADATA_SCRUBBER: &str = "metadata_scrubber";
+pub const MODULE_BATES_STAMP: &str = "bates_stamp";
+pub const MODULE_PREFLIGHT_OCR: &str = "preflight_ocr";
+pub const MODULE_REDACTION_CERT: &str = "redaction_cert";
+
+pub const PRODUCTION_DESK_MODULE_IDS: [&str; 4] = [
+    MODULE_METADATA_SCRUBBER,
+    MODULE_BATES_STAMP,
+    MODULE_PREFLIGHT_OCR,
+    MODULE_REDACTION_CERT,
+];
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct LicenseCache {
@@ -34,6 +46,18 @@ struct KeyPayload {
     key_type: String,
     seat: String,
     exp: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductionDeskEntitlement {
+    pub claims: OfflineKeyClaims,
+    pub modules: Vec<String>,
+}
+
+impl ProductionDeskEntitlement {
+    pub fn allows(&self, module_id: &str) -> bool {
+        self.modules.iter().any(|id| id == module_id)
+    }
 }
 
 pub struct LicenseManager {
@@ -96,7 +120,8 @@ impl LicenseManager {
         };
 
         let json = serde_json::to_string_pretty(&cache).map_err(|e| e.to_string())?;
-        fs::write(&self.cache_path, json).map_err(|e| format!("Could not save the license file: {e}"))?;
+        fs::write(&self.cache_path, json)
+            .map_err(|e| format!("Could not save the license file: {e}"))?;
         Ok(badge_for(&claims))
     }
 
@@ -122,8 +147,8 @@ pub fn validate_offline_key(key: &str) -> Result<OfflineKeyClaims, String> {
         return Err("License key is not valid.".to_string());
     }
 
-    let parsed: KeyPayload = serde_json::from_slice(payload)
-        .map_err(|_| "License key is not valid.".to_string())?;
+    let parsed: KeyPayload =
+        serde_json::from_slice(payload).map_err(|_| "License key is not valid.".to_string())?;
     if parsed.v != 1 {
         return Err("License key is not valid.".to_string());
     }
@@ -147,6 +172,21 @@ pub fn validate_offline_key(key: &str) -> Result<OfflineKeyClaims, String> {
     })
 }
 
+/// Authorize the local production desk from a v1.0.1 Ed25519 key.
+///
+/// Trial, founder, and commercial keys that pass validate_offline_key receive all four module ids.
+/// The check uses the compiled public key and the key text supplied by the caller.
+pub fn authorize_production_desk(key: &str) -> Result<ProductionDeskEntitlement, String> {
+    let claims = validate_offline_key(key)?;
+    Ok(ProductionDeskEntitlement {
+        claims,
+        modules: PRODUCTION_DESK_MODULE_IDS
+            .iter()
+            .map(|module_id| (*module_id).to_string())
+            .collect(),
+    })
+}
+
 fn badge_for(claims: &OfflineKeyClaims) -> String {
     match claims.key_type.as_str() {
         "trial" => "Evaluation license active.".to_string(),
@@ -165,6 +205,11 @@ fn normalize_key_text(key: &str) -> String {
 fn seat_chars_ok(seat: &str) -> bool {
     seat.chars()
         .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+#[cfg(test)]
+pub(crate) fn license_public_key() -> &'static [u8; 32] {
+    &ED25519_PUBLIC_KEY
 }
 
 fn verify_ed25519(message: &[u8], signature: &[u8]) -> bool {
@@ -210,26 +255,32 @@ fn base32_value(ch: char) -> Option<u8> {
 }
 
 #[cfg(test)]
+pub(crate) const EVAL_KEY_UNEXPIRED: &str = "PMRGK-6DQEI-5CEMR-QGI3S-2MJRF-UYDCI-RMEJU-WC5BC-HIRDE-MBSGY-WTCMJ-NGAYS-ELBCO-NSWC5-BCHIR-ECTCQ-JBAS2-MBREI-WCE5D-ZOBSS-EORCO-RZGSY-LMEIW-CE5RC-HIYX2-LUJ2E-PZ5O3-VFVKT-GKYXW-4D322-52S7T-QC3VD-KSEDV-PNNFQ-KPBPC-WCFN2-OA5AL-ZDGY2-YAW7J-PZ2AY-F2JFY-JSPXU-DIISX-YDWZX-PC2UW-ZBQY";
+
+#[cfg(test)]
+pub(crate) const EVAL_KEY_EXPIRED: &str = "PMRGK-6DQEI-5CEMR-QGIYC-2MBRF-UYDCI-RMEJU-WC5BC-HIRDE-MBRHE-WTCMR-NGAYS-ELBCO-NSWC5-BCHIR-ECTCQ-JBAS2-MBREI-WCE5D-ZOBSS-EORCO-RZGSY-LMEIW-CE5RC-HIYX2-LX37K-HDZOM-3OY7Y-K2GAA-BJPHR-CG2BX-D7DGY-A5X43-DT6EY-JJZA5-OJG3F-GOCCJ-EO5BR-NY4SI-LCYDF-CVJ6H-E2QWE-KEYN2-L5XYI-DI4YJ-3EAY";
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    const VALID_KEY: &str = "PMRGK-6DQEI-5CEMR-QGI3S-2MJRF-UYDCI-RMEJU-WC5BC-HIRDE-MBSGY-WTCMJ-NGAYS-ELBCO-NSWC5-BCHIR-ECTCQ-JBAS2-MBREI-WCE5D-ZOBSS-EORCO-RZGSY-LMEIW-CE5RC-HIYX2-LUJ2E-PZ5O3-VFVKT-GKYXW-4D322-52S7T-QC3VD-KSEDV-PNNFQ-KPBPC-WCFN2-OA5AL-ZDGY2-YAW7J-PZ2AY-F2JFY-JSPXU-DIISX-YDWZX-PC2UW-ZBQY";
-    const EXPIRED_KEY: &str = "PMRGK-6DQEI-5CEMR-QGIYC-2MBRF-UYDCI-RMEJU-WC5BC-HIRDE-MBRHE-WTCMR-NGAYS-ELBCO-NSWC5-BCHIR-ECTCQ-JBAS2-MBREI-WCE5D-ZOBSS-EORCO-RZGSY-LMEIW-CE5RC-HIYX2-LX37K-HDZOM-3OY7Y-K2GAA-BJPHR-CG2BX-D7DGY-A5X43-DT6EY-JJZA5-OJG3F-GOCCJ-EO5BR-NY4SI-LCYDF-CVJ6H-E2QWE-KEYN2-L5XYI-DI4YJ-3EAY";
-
     #[test]
     fn accepts_signed_unexpired_eval_key() {
-        let claims = validate_offline_key(VALID_KEY).expect("valid key");
+        let claims = validate_offline_key(EVAL_KEY_UNEXPIRED).expect("valid key");
         assert_eq!(claims.seat, "ALPHA-01");
         assert_eq!(claims.key_type, "trial");
-        assert_eq!(claims.expires_on, NaiveDate::from_ymd_opt(2027, 11, 1).unwrap());
+        assert_eq!(
+            claims.expires_on,
+            NaiveDate::from_ymd_opt(2027, 11, 1).unwrap()
+        );
     }
 
     #[test]
     fn rejects_expired_and_tampered_keys() {
-        let err = validate_offline_key(EXPIRED_KEY).unwrap_err();
+        let err = validate_offline_key(EVAL_KEY_EXPIRED).unwrap_err();
         assert_eq!(err, "License key expired.");
 
-        let mut tampered = VALID_KEY.to_string();
+        let mut tampered = EVAL_KEY_UNEXPIRED.to_string();
         tampered.replace_range(10..11, "A");
         assert_eq!(
             validate_offline_key(&tampered).unwrap_err(),
@@ -249,7 +300,9 @@ mod tests {
             Utc::now().timestamp_millis()
         ));
         let mgr = LicenseManager::with_cache(path.clone());
-        let badge = mgr.activate_offline_key(VALID_KEY).expect("activate");
+        let badge = mgr
+            .activate_offline_key(EVAL_KEY_UNEXPIRED)
+            .expect("activate");
         assert_eq!(badge, "Evaluation license active.");
         let (active, text) = mgr.verify_offline();
         assert!(active);
@@ -263,5 +316,39 @@ mod tests {
         assert!(!active);
         assert_eq!(text, "License file was changed.");
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn production_desk_entitlement_follows_v1_key() {
+        let grant = authorize_production_desk(EVAL_KEY_UNEXPIRED).expect("grant");
+        assert_eq!(grant.claims.seat, "ALPHA-01");
+        assert_eq!(grant.claims.key_type, "trial");
+        assert_eq!(
+            grant.modules,
+            PRODUCTION_DESK_MODULE_IDS
+                .iter()
+                .map(|module_id| (*module_id).to_string())
+                .collect::<Vec<_>>()
+        );
+        assert!(grant.allows(MODULE_METADATA_SCRUBBER));
+        assert!(grant.allows(MODULE_BATES_STAMP));
+        assert!(grant.allows(MODULE_PREFLIGHT_OCR));
+        assert!(grant.allows(MODULE_REDACTION_CERT));
+
+        let narrowed = ProductionDeskEntitlement {
+            claims: grant.claims.clone(),
+            modules: vec![MODULE_METADATA_SCRUBBER.to_string()],
+        };
+        assert!(narrowed.allows(MODULE_METADATA_SCRUBBER));
+        assert!(!narrowed.allows(MODULE_BATES_STAMP));
+
+        assert_eq!(
+            authorize_production_desk(EVAL_KEY_EXPIRED).unwrap_err(),
+            "License key expired."
+        );
+        assert_eq!(
+            authorize_production_desk("not-a-key").unwrap_err(),
+            "License key is not valid."
+        );
     }
 }
