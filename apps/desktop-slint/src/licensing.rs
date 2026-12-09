@@ -154,6 +154,7 @@ pub fn validate_offline_key(key: &str) -> Result<OfflineKeyClaims, String> {
 ///
 /// Trial, founder, and commercial keys that pass validate_offline_key receive all four module ids.
 /// The check uses the compiled public key and the key text supplied by the caller.
+/// Callers write output files only after this function returns.
 pub fn authorize_production_desk(key: &str) -> Result<ProductionDeskEntitlement, String> {
     let claims = validate_offline_key(key)?;
     Ok(ProductionDeskEntitlement {
@@ -376,6 +377,25 @@ mod tests {
         assert!(!active);
         assert_eq!(text, "License file was changed.");
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn production_desk_grant_stays_closed_until_the_signature_matches() {
+        let (message, signature, public_key) = signed_trial_payload();
+        assert!(verify_ed25519_with_key(&message, &signature, &public_key));
+        let mut flipped = signature;
+        flipped[63] ^= 0xff;
+        assert!(!verify_ed25519_with_key(&message, &flipped, &public_key));
+        assert_eq!(
+            authorize_production_desk("not-a-key").unwrap_err(),
+            "License key is not valid."
+        );
+        let grant = authorize_production_desk(EVAL_KEY_UNEXPIRED).expect("grant");
+        assert_eq!(grant.modules.len(), PRODUCTION_DESK_MODULE_IDS.len());
+        assert!(grant
+            .modules
+            .iter()
+            .all(|module_id| { PRODUCTION_DESK_MODULE_IDS.contains(&module_id.as_str()) }));
     }
 
     #[test]

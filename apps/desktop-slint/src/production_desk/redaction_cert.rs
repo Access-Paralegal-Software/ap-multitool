@@ -1,7 +1,9 @@
 //! True PDF redaction and the Ed25519 verification certificate.
 //!
 //! Redaction removes text runs and image draws that intersect a box, deletes the image objects,
-//! and paints black rectangles. The certificate signs the input hash, output hash, seat, reason,
+//! and paints black rectangles. The black mark is drawn after the operators are removed.
+//! The page is read again and rejected when target text still intersects a box.
+//! The certificate signs the input hash, output hash, seat, reason,
 //! and boxes with the desk attestation key. That key is not the license key.
 //! A certificate detects a change to the signed payload or the redacted file hash.
 //! The signing seed is compiled into this program so the check stays offline and repeatable.
@@ -226,7 +228,7 @@ pub fn redact_pdf_bytes(
     spec: RedactionSpec,
 ) -> Result<RedactedPdf, DeskError> {
     let job = authorize_redaction(spec, license_key)?;
-    let input_sha256 = pdf_engine::sha256_hex(input);
+    let input_sha256 = super::checked_sha256(input)?;
     let mut document = pdf_engine::load_pdf_bytes(input).map_err(DeskError::Pdf)?;
     if document.trailer.has(b"Encrypt") {
         return Err(DeskError::Pdf(
@@ -260,7 +262,14 @@ pub fn redact_pdf_bytes(
         if page_boxes.is_empty() {
             continue;
         }
-        plans.push((*page_id, plan_page(&document, *page_id, &page_boxes)?));
+        let plan = plan_page(&document, *page_id, &page_boxes)?;
+        let hits = text_inside_boxes(&plan.content, &page_boxes)?;
+        if !hits.is_empty() {
+            return Err(DeskError::Pdf(
+                "Residual text remains in a redaction region.".to_string(),
+            ));
+        }
+        plans.push((*page_id, plan));
     }
     let mut images = Vec::new();
     for (page_id, plan) in plans {
@@ -280,7 +289,7 @@ pub fn redact_pdf_bytes(
     pdf_engine::recompute_max_id(&mut document);
     let bytes = pdf_engine::save_pdf_bytes(&mut document)
         .map_err(|err| DeskError::Pdf(format!("Could not write the PDF: {err}")))?;
-    let output_sha256 = pdf_engine::sha256_hex(&bytes);
+    let output_sha256 = super::checked_sha256(&bytes)?;
     let payload = attestation_payload(&job, &input_sha256, &output_sha256)?;
     let attestation = sign_attestation(&payload)?;
     Ok(RedactedPdf { bytes, attestation })
@@ -379,7 +388,7 @@ pub fn verify_certificate_pdf(
     if review.detail != "Signature matches." {
         return Ok(review);
     }
-    let output_sha256 = pdf_engine::sha256_hex(redacted_bytes);
+    let output_sha256 = super::checked_sha256(redacted_bytes)?;
     if payload.output_sha256 != output_sha256 {
         return Ok(VerificationResult {
             shape_ok: false,
@@ -412,6 +421,111 @@ pub fn format_box(item: &RedactionBox) -> String {
         "{}:{:.4}:{:.4}:{:.4}:{:.4}",
         item.page, item.x, item.y, item.width, item.height
     )
+}
+
+/// Text runs whose bounds intersect a redaction box.
+///
+/// The check reads content-stream operators. A painted rectangle does not hide a text run.
+pub fn text_inside_boxes(content: &[u8], boxes: &[RedactionBox]) -> Result<Vec<String>, DeskError> {
+    if content.is_empty() || boxes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let operations = Content::decode(content)
+        .map_err(|err| DeskError::Pdf(format!("Could not read page content: {err}")))?
+        .operations;
+    if !graphics_balanced(&operations) {
+        return Err(DeskError::Pdf(
+            "Page content graphics state is not balanced.".to_string(),
+        ));
+    }
+    let mut state = GraphicsState::identity();
+    let mut stack = Vec::new();
+    let mut hits = Vec::new();
+    for operation in &operations {
+        match operation.operator.as_str() {
+            "q" => stack.push(state.clone()),
+            "Q" => {
+                state = stack.pop().ok_or_else(|| {
+                    DeskError::Pdf("Page content graphics state is not balanced.".to_string())
+                })?;
+            }
+            "cm" => {
+                let nums = require_numbers(operation, 6)?;
+                state.ctm = concat_cm(
+                    [nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]],
+                    state.ctm,
+                );
+            }
+            "BT" => {
+                state.text.x = 0.0;
+                state.text.y = 0.0;
+                state.text.line_x = 0.0;
+                state.text.line_y = 0.0;
+                state.text.scale_x = 1.0;
+                state.text.scale_y = 1.0;
+                state.text.rotated = false;
+            }
+            "Tm" => {
+                let nums = require_numbers(operation, 6)?;
+                apply_tm(
+                    &mut state.text,
+                    nums[0],
+                    nums[1],
+                    nums[2],
+                    nums[3],
+                    nums[4],
+                    nums[5],
+                );
+            }
+            "Td" => {
+                let nums = require_numbers(operation, 2)?;
+                apply_td(&mut state.text, nums[0], nums[1]);
+            }
+            "TD" => {
+                let nums = require_numbers(operation, 2)?;
+                state.text.leading = -nums[1];
+                apply_td(&mut state.text, nums[0], nums[1]);
+            }
+            "T*" => apply_t_star(&mut state.text),
+            "Tf" => {
+                let size = operation
+                    .operands
+                    .get(1)
+                    .and_then(number)
+                    .ok_or_else(text_operator_error)?;
+                state.text.font_size = size;
+            }
+            "Tc" => {
+                let nums = require_numbers(operation, 1)?;
+                state.text.char_spacing = nums[0];
+            }
+            "Tw" => {
+                let nums = require_numbers(operation, 1)?;
+                state.text.word_spacing = nums[0];
+            }
+            "Tz" => {
+                let nums = require_numbers(operation, 1)?;
+                state.text.scale_percent = nums[0];
+            }
+            "TL" => {
+                let nums = require_numbers(operation, 1)?;
+                state.text.leading = nums[0];
+            }
+            "Tj" | "TJ" | "'" | "\"" => {
+                let (hit, label) = text_run(operation, &mut state, boxes)?;
+                if hit && !label.is_empty() {
+                    hits.push(label);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return Err(DeskError::Pdf(
+            "Page content graphics state is not balanced.".to_string(),
+        ));
+    }
+    Ok(hits)
 }
 
 fn plan_page(
@@ -586,11 +700,20 @@ fn show_text(
     state: &mut GraphicsState,
     boxes: &[RedactionBox],
 ) -> Result<bool, DeskError> {
+    let (hit, _) = text_run(operation, state, boxes)?;
+    Ok(!hit)
+}
+
+fn text_run(
+    operation: &Operation,
+    state: &mut GraphicsState,
+    boxes: &[RedactionBox],
+) -> Result<(bool, String), DeskError> {
     let (bytes, adjustments) = shown_bytes(operation, &mut state.text)?;
     let raw = run_raw(&state.text, &bytes, adjustments);
     let hit = run_hits(state, raw, boxes);
     state.text.x += state.text.scale_x * raw;
-    Ok(!hit)
+    Ok((hit, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 fn shown_bytes(operation: &Operation, text: &mut TextState) -> Result<(Vec<u8>, f32), DeskError> {
@@ -1274,5 +1397,31 @@ mod tests {
         assert_ne!(attestation_public_key(), *license_public_key());
         let again = sign_attestation(&payload).expect("sign again");
         assert_eq!(again.signature_hex, signed.signature_hex);
+    }
+
+    #[test]
+    fn text_inside_a_box_is_reported_from_the_content_stream() {
+        let covered = RedactionBox {
+            page: 1,
+            x: 60.0,
+            y: 710.0,
+            width: 120.0,
+            height: 30.0,
+        };
+        let missed = RedactionBox {
+            page: 1,
+            x: 10.0,
+            y: 10.0,
+            width: 20.0,
+            height: 20.0,
+        };
+        let content = b"BT /F1 12 Tf 72 720 Td (Hello) Tj ET";
+        let hits = text_inside_boxes(content, &[covered.clone()]).expect("hits");
+        assert_eq!(hits, vec!["Hello".to_string()]);
+        let clear = text_inside_boxes(content, &[missed]).expect("miss");
+        assert!(clear.is_empty());
+        let painted = b"q\n0 0 0 rg\n60.0000 710.0000 120.0000 30.0000 re\nf\nQ\nBT /F1 12 Tf 72 720 Td (Hello) Tj ET";
+        let still = text_inside_boxes(painted, &[covered]).expect("paint does not hide text");
+        assert_eq!(still, vec!["Hello".to_string()]);
     }
 }

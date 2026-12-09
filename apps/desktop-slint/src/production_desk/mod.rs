@@ -15,6 +15,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::licensing;
+use crate::pdf_engine;
 
 /// Local processing choice recorded with a matter.
 ///
@@ -432,16 +433,19 @@ pub fn require_module(
 
 const OFFLINE_USAGE: &str = "\
 Usage: production-desk scrub --key KEY --input FILE --output FILE [--report FILE]
+production-desk stamp --key KEY --input FILE --output FILE --prefix PREFIX --start N --padding N [--suffix TEXT] [--pages FIRST-LAST] [--source NAME] [--manifest FILE]
 production-desk preflight --key KEY --input FILE [--report FILE]
 production-desk ocr --key KEY --input FILE --output FILE [--text PAGE:TEXT] [--report FILE]
 production-desk redact --key KEY --input FILE --output FILE --cert FILE --reason TEXT --box PAGE,X,Y,WIDTH,HEIGHT [--report FILE]";
 
-/// Local commands for scrub, preflight, OCR text, and redaction.
+/// Local commands for scrub, stamp, preflight, OCR text, and redaction.
 ///
 /// The work reads and writes the paths the caller supplies. It does not open a socket.
+/// Each command checks the Ed25519 key before it writes an output file.
 pub fn run_offline(args: &[String]) -> Result<(), DeskError> {
     match args.first().map(String::as_str) {
         Some("scrub") => run_scrub(args),
+        Some("stamp") => run_stamp(args),
         Some("preflight") => run_preflight(args),
         Some("ocr") => run_ocr(args),
         Some("redact") => run_redact(args),
@@ -459,6 +463,92 @@ fn run_scrub(args: &[String]) -> Result<(), DeskError> {
         write_json(report_path, &scrubbed.report)?;
     }
     println!("{}", scrubbed.report.summary);
+    Ok(())
+}
+
+fn run_stamp(args: &[String]) -> Result<(), DeskError> {
+    let flags = take_flags(args, "stamp")?;
+    let key = require_single(&flags, "--key")?;
+    let input = require_single(&flags, "--input")?;
+    let output = require_single(&flags, "--output")?;
+    let prefix = require_single(&flags, "--prefix")?;
+    let start = parse_whole_number(require_single(&flags, "--start")?, "Bates start number")?;
+    let padding = parse_padding(require_single(&flags, "--padding")?)?;
+    let suffix = optional_single(&flags, "--suffix")?.unwrap_or("");
+    let pages = optional_single(&flags, "--pages")?;
+    let source = optional_single(&flags, "--source")?;
+    let manifest = optional_single(&flags, "--manifest")?;
+    reject_unexpected(
+        &flags,
+        &[
+            "--key",
+            "--input",
+            "--output",
+            "--prefix",
+            "--start",
+            "--padding",
+            "--suffix",
+            "--pages",
+            "--source",
+            "--manifest",
+        ],
+    )?;
+    require_module(key, licensing::MODULE_BATES_STAMP)?;
+    let page_range = match pages {
+        Some(value) => Some(parse_stamp_pages(value)?),
+        None => None,
+    };
+    let source_name = match source {
+        Some(value) => value.to_string(),
+        None => file_label(input)?,
+    };
+    let bytes = fs::read(input).map_err(|err| io_message("read the input file", err))?;
+    let set = bates_stamp::stamp_set(
+        &[bates_stamp::StampSource {
+            source_name: &source_name,
+            output_path: output,
+            bytes: &bytes,
+            page_range,
+        }],
+        key,
+        bates_stamp::BatesConfig {
+            prefix: prefix.to_string(),
+            start_number: start,
+            padding,
+            suffix: suffix.to_string(),
+        },
+    )?;
+    let stamped = set.files.first().ok_or_else(|| {
+        DeskError::Invalid("Production set needs at least one document.".to_string())
+    })?;
+    commit_local_bytes(output, &stamped.bytes, &stamped.bytes)?;
+    let stored = match fs::read(output) {
+        Ok(stored) => stored,
+        Err(err) => {
+            let _ = fs::remove_file(output);
+            return Err(io_message("read the output file", err));
+        }
+    };
+    if let Err(err) =
+        bates_stamp::confirm_index_digests(&stamped.row, &bytes, &bytes, &stamped.bytes, &stored)
+    {
+        let _ = fs::remove_file(output);
+        return Err(err);
+    }
+    if let Some(manifest_path) = manifest {
+        if let Err(err) = write_json(manifest_path, &set.manifest) {
+            let _ = fs::remove_file(output);
+            let _ = fs::remove_file(manifest_path);
+            return Err(err);
+        }
+    }
+    println!(
+        "Bates stamp\nInput SHA-256: {}\nOutput SHA-256: {}\nBates start: {}\nBates end: {}",
+        stamped.row.input_sha256,
+        stamped.row.output_sha256,
+        stamped.row.bates_start,
+        stamped.row.bates_end
+    );
     Ok(())
 }
 
@@ -566,7 +656,8 @@ fn take_flags<'a>(args: &'a [String], command: &str) -> Result<FlagSet<'a>, Desk
         };
         match flag {
             "--box" | "--text" => repeats.push((flag, value.as_str())),
-            "--key" | "--input" | "--output" | "--report" | "--cert" | "--reason" => {
+            "--key" | "--input" | "--output" | "--report" | "--cert" | "--reason" | "--prefix"
+            | "--start" | "--padding" | "--suffix" | "--pages" | "--source" | "--manifest" => {
                 singles.push((flag, value.as_str()));
             }
             _ => return Err(DeskError::Invalid(format!("Unknown argument {flag}."))),
@@ -662,13 +753,83 @@ fn box_parse_error() -> DeskError {
 }
 
 fn write_bytes(path: &str, bytes: &[u8]) -> Result<(), DeskError> {
-    if let Some(parent) = Path::new(path).parent() {
+    commit_local_bytes(path, bytes, bytes)
+}
+
+/// Hash `bytes`, require `read_back` to have the same length, then write the file.
+///
+/// A length mismatch returns before any output file is created.
+pub fn commit_local_bytes(path: &str, bytes: &[u8], read_back: &[u8]) -> Result<(), DeskError> {
+    let digest = pdf_engine::hash_bytes_with_read_back(bytes, read_back).map_err(DeskError::Pdf)?;
+    let destination = Path::new(path);
+    if let Some(parent) = destination.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|err| io_message("create the output folder", err))?;
         }
     }
-    fs::write(path, bytes).map_err(|err| io_message("write the output file", err))
+    let temp_path = format!("{path}.part");
+    let temp = Path::new(&temp_path);
+    if let Err(err) = fs::write(temp, bytes) {
+        return Err(io_message("write the output file", err));
+    }
+    let stored = match fs::read(temp) {
+        Ok(stored) => stored,
+        Err(err) => {
+            let _ = fs::remove_file(temp);
+            return Err(io_message("read the output file", err));
+        }
+    };
+    if stored.len() as u64 != digest.byte_count
+        || pdf_engine::sha256_hex(&stored) != digest.sha256_hex
+    {
+        let _ = fs::remove_file(temp);
+        return Err(DeskError::Pdf(format!(
+            "Hashed byte count {}. Read-back byte count {}.",
+            digest.byte_count,
+            stored.len()
+        )));
+    }
+    if destination.exists() {
+        if let Err(err) = fs::remove_file(destination) {
+            let _ = fs::remove_file(temp);
+            return Err(io_message("replace the output file", err));
+        }
+    }
+    if let Err(err) = fs::rename(temp, destination) {
+        let _ = fs::remove_file(temp);
+        return Err(io_message("write the output file", err));
+    }
+    let final_bytes = match fs::read(destination) {
+        Ok(stored) => stored,
+        Err(err) => {
+            let _ = fs::remove_file(destination);
+            return Err(io_message("read the output file", err));
+        }
+    };
+    if final_bytes.len() as u64 != digest.byte_count
+        || pdf_engine::sha256_hex(&final_bytes) != digest.sha256_hex
+    {
+        let _ = fs::remove_file(destination);
+        return Err(DeskError::Pdf(format!(
+            "Hashed byte count {}. Read-back byte count {}.",
+            digest.byte_count,
+            final_bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn checked_sha256(bytes: &[u8]) -> Result<String, DeskError> {
+    checked_sha256_read_back(bytes, bytes)
+}
+
+pub(crate) fn checked_sha256_read_back(
+    bytes: &[u8],
+    read_back: &[u8],
+) -> Result<String, DeskError> {
+    let digest = pdf_engine::hash_bytes_with_read_back(bytes, read_back).map_err(DeskError::Pdf)?;
+    Ok(digest.sha256_hex)
 }
 
 fn write_json<T: serde::Serialize>(path: &str, value: &T) -> Result<(), DeskError> {
@@ -720,6 +881,33 @@ fn parse_scrub_args(args: &[String]) -> Result<ScrubArgs<'_>, DeskError> {
     })
 }
 
+fn parse_whole_number(value: &str, label: &str) -> Result<u32, DeskError> {
+    value
+        .parse::<u32>()
+        .map_err(|_| DeskError::Invalid(format!("{label} must be a whole number.")))
+}
+
+fn parse_padding(value: &str) -> Result<u8, DeskError> {
+    value
+        .parse::<u8>()
+        .map_err(|_| DeskError::Invalid("Bates padding must be a whole number.".to_string()))
+}
+
+fn parse_stamp_pages(value: &str) -> Result<bates_stamp::PageRange, DeskError> {
+    let Some((first, last)) = value.split_once('-') else {
+        return Err(DeskError::Invalid(
+            "Page range must be FIRST-LAST.".to_string(),
+        ));
+    };
+    let first = first
+        .parse::<u32>()
+        .map_err(|_| DeskError::Invalid("Page range must be FIRST-LAST.".to_string()))?;
+    let last = last
+        .parse::<u32>()
+        .map_err(|_| DeskError::Invalid("Page range must be FIRST-LAST.".to_string()))?;
+    bates_stamp::PageRange::new(first, last)
+}
+
 fn io_message(action: &str, err: std::io::Error) -> DeskError {
     DeskError::Pdf(format!("Could not {action}: {err}"))
 }
@@ -749,8 +937,9 @@ mod tests {
 
     #[test]
     fn scrub_usage_requires_key_input_and_output() {
-        let err = run_offline(&["stamp".to_string()]).unwrap_err();
+        let err = run_offline(&["catalog".to_string()]).unwrap_err();
         assert!(err.to_string().contains("production-desk scrub"));
+        assert!(err.to_string().contains("production-desk stamp"));
         let err = run_offline(&[
             "scrub".to_string(),
             "--input".to_string(),
@@ -760,6 +949,51 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(err.to_string(), "Missing --key.");
+    }
+
+    #[test]
+    fn read_back_mismatch_does_not_create_a_file() {
+        let dir = std::env::temp_dir().join(format!("ap-desk-commit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let output = dir.join("out.pdf");
+        let output_text = output.display().to_string();
+        let err =
+            commit_local_bytes(&output_text, b"0123456789abcdef", b"0123456789abcde").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Hashed byte count 16. Read-back byte count 15."
+        );
+        assert!(!output.exists());
+        assert!(!dir.join("out.pdf.part").exists());
+
+        commit_local_bytes(&output_text, b"0123456789abcdef", b"0123456789abcdef").expect("write");
+        let stored = fs::read(&output).expect("stored");
+        assert_eq!(stored, b"0123456789abcdef");
+        crate::pdf_engine::confirm_read_back_count(16, stored.len() as u64).expect("count");
+        let _ = fs::remove_dir_all(&dir);
+
+        let stamp_out =
+            std::env::temp_dir().join(format!("ap-desk-stamp-key-{}.pdf", std::process::id()));
+        let _ = fs::remove_file(&stamp_out);
+        let err = run_offline(&[
+            "stamp".to_string(),
+            "--key".to_string(),
+            "not-a-key".to_string(),
+            "--input".to_string(),
+            "missing.pdf".to_string(),
+            "--output".to_string(),
+            stamp_out.display().to_string(),
+            "--prefix".to_string(),
+            "ACME".to_string(),
+            "--start".to_string(),
+            "1".to_string(),
+            "--padding".to_string(),
+            "4".to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(err.to_string(), "License key is not valid.");
+        assert!(!stamp_out.exists());
     }
 
     #[test]

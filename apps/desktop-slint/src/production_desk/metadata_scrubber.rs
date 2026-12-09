@@ -3,6 +3,7 @@
 //! Removes document-info keys and XMP metadata streams, then writes cleared dates.
 //! The work stays in memory and in the caller-supplied output. No socket is opened.
 //! The audit helper copies the scrub digests into a local record.
+//! Input and output digests use a second byte count before the report is returned.
 //! Author: Alan Woodyard.
 
 use crate::licensing;
@@ -31,13 +32,13 @@ pub struct ScrubbedPdf {
 
 pub fn scrub_pdf_bytes(input: &[u8], license_key: &str) -> Result<ScrubbedPdf, DeskError> {
     super::require_module(license_key, licensing::MODULE_METADATA_SCRUBBER)?;
-    let input_sha256 = sha256_hex(input);
+    let input_sha256 = super::checked_sha256(input)?;
     let mut document = Document::load_mem(input)
         .map_err(|err| DeskError::Pdf(format!("Could not read the PDF: {err}")))?;
     let stripped_fields = scrub_document(&mut document)?;
     let bytes = pdf_engine::save_pdf_bytes(&mut document)
         .map_err(|err| DeskError::Pdf(format!("Could not write the PDF: {err}")))?;
-    let output_sha256 = sha256_hex(&bytes);
+    let output_sha256 = super::checked_sha256(&bytes)?;
     let summary = build_summary(&input_sha256, &output_sha256, &stripped_fields);
     Ok(ScrubbedPdf {
         bytes,
@@ -299,6 +300,7 @@ fn build_summary(input_sha256: &str, output_sha256: &str, stripped_fields: &[Str
     )
 }
 
+#[cfg(test)]
 fn sha256_hex(bytes: &[u8]) -> String {
     crate::pdf_engine::sha256_hex(bytes)
 }

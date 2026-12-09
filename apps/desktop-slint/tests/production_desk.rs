@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ap_desktop_slint::licensing::{self, LicenseManager};
 use ap_desktop_slint::pdf_engine;
 use ap_desktop_slint::production_desk::bates_stamp::{
-    audit_for_stamp, authorize_bates, stamp_pdf_bytes, stamp_set, verify_manifest,
-    write_stamped_file, BatesConfig, PageRange, StampSource,
+    audit_for_stamp, authorize_bates, confirm_index_digests, stamp_pdf_bytes, stamp_set,
+    verify_manifest, write_stamped_file, BatesConfig, PageRange, ProductionManifest, StampSource,
 };
 use ap_desktop_slint::production_desk::metadata_scrubber::{
     audit_for_scrub, scrub_pdf_bytes, ScrubReport,
@@ -19,11 +19,12 @@ use ap_desktop_slint::production_desk::preflight_ocr::{
     PageText, PreflightRequest,
 };
 use ap_desktop_slint::production_desk::redaction_cert::{
-    audit_for_redaction, authorize_redaction, certificate_pdf, redact_pdf_bytes,
+    audit_for_redaction, authorize_redaction, certificate_pdf, redact_pdf_bytes, text_inside_boxes,
     verify_certificate_pdf, RedactionBox, RedactionSpec,
 };
 use ap_desktop_slint::production_desk::{
-    companion_sync_ref, record_mode, run_offline, ActorRole, CollaborationKind, ProcessingMode,
+    commit_local_bytes, companion_sync_ref, record_mode, run_offline, ActorRole, CollaborationKind,
+    ProcessingMode,
 };
 use lopdf::{Dictionary, Document, Object};
 use sha2::{Digest, Sha256};
@@ -359,6 +360,30 @@ fn bates_stamp_and_index_are_stable_offline() {
     assert_eq!(set.manifest.rows[1].bates_start, "ACME000009-EX");
     assert_eq!(set.manifest.rows[1].bates_end, "ACME000009-EX");
     verify_manifest(&set.manifest).expect("manifest");
+    confirm_index_digests(
+        &set.files[0].row,
+        &alpha,
+        &alpha,
+        &set.files[0].bytes,
+        &set.files[0].bytes,
+    )
+    .expect("digests");
+    let mismatch_path = dir.join("mismatch.pdf");
+    let mismatch_len = set.files[0].bytes.len();
+    let mismatch = commit_local_bytes(
+        mismatch_path.to_str().unwrap(),
+        &set.files[0].bytes,
+        &set.files[0].bytes[..mismatch_len - 1],
+    )
+    .unwrap_err();
+    assert_eq!(
+        mismatch.to_string(),
+        format!(
+            "Hashed byte count {mismatch_len}. Read-back byte count {}.",
+            mismatch_len - 1
+        )
+    );
+    assert!(!mismatch_path.exists());
 
     let repeated = stamp_set(
         &[
@@ -398,6 +423,94 @@ fn bates_stamp_and_index_are_stable_offline() {
     .expect("stamp audit");
     assert_eq!(strict.input_sha256, set.manifest.rows[0].input_sha256);
     assert_eq!(strict.output_sha256, set.manifest.rows[0].output_sha256);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stamp_command_writes_a_manifest_after_read_back() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ap-bates-cli-{stamp}"));
+    fs::create_dir_all(&dir).unwrap();
+    let input_path = dir.join("motion.pdf");
+    let output_path = dir.join("stamped.pdf");
+    let manifest_path = dir.join("index.json");
+    let input = sample_pdf_pages(2);
+    fs::write(&input_path, &input).unwrap();
+
+    let expired = run_offline(&[
+        "stamp".to_string(),
+        "--key".to_string(),
+        EVAL_KEY_EXPIRED.to_string(),
+        "--input".to_string(),
+        input_path.display().to_string(),
+        "--output".to_string(),
+        output_path.display().to_string(),
+        "--prefix".to_string(),
+        "EX".to_string(),
+        "--start".to_string(),
+        "5".to_string(),
+        "--padding".to_string(),
+        "6".to_string(),
+        "--suffix".to_string(),
+        "-R".to_string(),
+        "--pages".to_string(),
+        "2-2".to_string(),
+        "--manifest".to_string(),
+        manifest_path.display().to_string(),
+    ])
+    .unwrap_err();
+    assert_eq!(expired.to_string(), "License key expired.");
+    assert!(!output_path.exists());
+    assert!(!manifest_path.exists());
+
+    run_offline(&[
+        "stamp".to_string(),
+        "--key".to_string(),
+        EVAL_KEY_UNEXPIRED.to_string(),
+        "--input".to_string(),
+        input_path.display().to_string(),
+        "--output".to_string(),
+        output_path.display().to_string(),
+        "--prefix".to_string(),
+        "EX".to_string(),
+        "--start".to_string(),
+        "5".to_string(),
+        "--padding".to_string(),
+        "6".to_string(),
+        "--suffix".to_string(),
+        "-R".to_string(),
+        "--pages".to_string(),
+        "2-2".to_string(),
+        "--source".to_string(),
+        "motion.pdf".to_string(),
+        "--manifest".to_string(),
+        manifest_path.display().to_string(),
+    ])
+    .expect("stamp cli");
+
+    let written = fs::read(&output_path).unwrap();
+    let manifest: ProductionManifest =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    verify_manifest(&manifest).expect("manifest");
+    assert_eq!(manifest.rows.len(), 1);
+    assert_eq!(manifest.rows[0].page_first, 2);
+    assert_eq!(manifest.rows[0].page_last, 2);
+    assert_eq!(manifest.rows[0].bates_start, "EX000005-R");
+    assert_eq!(manifest.rows[0].bates_end, "EX000005-R");
+    assert_eq!(manifest.rows[0].input_sha256, sha256_hex(&input));
+    assert_eq!(manifest.rows[0].output_sha256, sha256_hex(&written));
+    pdf_engine::confirm_read_back_count(
+        written.len() as u64,
+        fs::read(&output_path).unwrap().len() as u64,
+    )
+    .expect("read back");
+    assert!(contains_bytes(&written, b"EX000005-R"));
+    assert!(!contains_bytes(&written, b"EX000006-R"));
+    confirm_index_digests(&manifest.rows[0], &input, &input, &written, &written)
+        .expect("row digests");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -496,6 +609,25 @@ fn convenience_and_strict_mode_records_stay_offline() {
 
     let bad_key = scrub_pdf_bytes(&input, "not-a-key").unwrap_err();
     assert_eq!(bad_key.to_string(), "License key is not valid.");
+}
+
+fn finding_detail<'a>(
+    report: &'a ap_desktop_slint::production_desk::preflight_ocr::PreflightReport,
+    scope: &str,
+    kind: &str,
+) -> &'a str {
+    report
+        .findings
+        .iter()
+        .find(|item| item.scope == scope && item.kind == kind)
+        .map(|item| item.detail.as_str())
+        .expect("finding")
+}
+
+fn page_content(bytes: &[u8]) -> Vec<u8> {
+    let document = Document::load_mem(bytes).expect("pdf");
+    let page_id = *document.get_pages().get(&1).expect("page");
+    pdf_engine::plain_page_content(&document, page_id).expect("content")
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -696,6 +828,23 @@ fn court_preflight_and_local_ocr_are_stable_offline() {
     assert_eq!(report.pages[0].text_char_count, 5);
     assert!(report.summary.contains("Text layer: yes"));
     assert!(report.summary.contains("Needs OCR: no"));
+    assert_eq!(finding_detail(&report, "document", "encryption"), "none");
+    assert_eq!(
+        finding_detail(&report, "document", "structure"),
+        "Catalog and page tree agree. Pages: 1."
+    );
+    assert_eq!(
+        finding_detail(&report, "page-1", "page"),
+        "612.0000 by 792.0000"
+    );
+    assert_eq!(
+        finding_detail(&report, "page-1", "font"),
+        "Helvetica standard"
+    );
+    assert!(finding_detail(&report, "page-1", "margin").starts_with("left 72.0000 bottom "));
+    assert!(report.findings.iter().any(|item| {
+        item.scope == "page-1" && item.kind == "margin" && item.detail == "under 72 points"
+    }));
 
     let kept = apply_local_ocr(&text_pdf, EVAL_KEY_UNEXPIRED, &[]).expect("existing text");
     assert_eq!(kept.bytes, text_pdf);
@@ -724,6 +873,11 @@ fn court_preflight_and_local_ocr_are_stable_offline() {
     assert_eq!(
         image_report.notes,
         vec!["Page 1 needs OCR. Images: 1.".to_string()]
+    );
+    assert_eq!(finding_detail(&image_report, "page-1", "font"), "none");
+    assert_eq!(
+        finding_detail(&image_report, "page-1", "margin"),
+        "left 72.0000 bottom 700.0000 right 440.0000 top -8.0000"
     );
     let missing = apply_local_ocr(&image_pdf, EVAL_KEY_UNEXPIRED, &[]).unwrap_err();
     assert_eq!(missing.to_string(), "Page 1 needs local OCR text.");
@@ -754,6 +908,12 @@ fn court_preflight_and_local_ocr_are_stable_offline() {
     assert_eq!(ocr.result.pages_recognized, 1);
     assert_eq!(ocr.result.text_char_count, 11);
     assert_eq!(ocr.result.extracted_text, "ACCOUNT 100");
+    assert_eq!(ocr.result.engine_name, "local");
+    assert_eq!(ocr.result.engine_mode, "offline");
+    assert_eq!(ocr.result.network_calls, 0);
+    assert!(ocr.result.detail.contains("Engine: local"));
+    assert!(ocr.result.detail.contains("Mode: offline"));
+    assert!(ocr.result.detail.contains("Network calls: 0"));
     assert!(contains_bytes(&stream_plain(&ocr.bytes), b"ACCOUNT 100"));
     let after = inspect_pdf(&ocr.bytes, "scan.pdf", EVAL_KEY_UNEXPIRED).expect("after ocr");
     assert!(after.has_text_layer);
@@ -813,6 +973,11 @@ fn true_redaction_and_certificate_are_stable_offline() {
     let bad_key = redact_pdf_bytes(b"not a pdf", EVAL_KEY_EXPIRED, spec.clone()).unwrap_err();
     assert_eq!(bad_key.to_string(), "License key expired.");
 
+    let boxes = spec.boxes.clone();
+    let before = page_content(&input);
+    let before_hits = text_inside_boxes(&before, &boxes).expect("before hits");
+    assert!(before_hits.iter().any(|text| text == "Hello"));
+    assert!(before_hits.iter().any(|text| text == "SECRET"));
     let redacted = redact_pdf_bytes(&input, EVAL_KEY_UNEXPIRED, spec.clone()).expect("redact");
     let repeated = redact_pdf_bytes(&input, EVAL_KEY_UNEXPIRED, spec).expect("redact again");
     assert_eq!(repeated.bytes, redacted.bytes);
@@ -834,6 +999,8 @@ fn true_redaction_and_certificate_are_stable_offline() {
     assert_eq!(redacted.attestation.payload.box_pages, vec![1, 1, 1]);
 
     let plain = stream_plain(&redacted.bytes);
+    let after_hits = text_inside_boxes(&page_content(&redacted.bytes), &boxes).expect("after hits");
+    assert!(after_hits.is_empty());
     assert!(!contains_bytes(&plain, b"Hello"));
     assert!(!contains_bytes(&plain, b"SECRET"));
     assert!(!contains_bytes(&plain, b"IMGSECRET-MARKER"));

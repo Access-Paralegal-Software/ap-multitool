@@ -3,11 +3,9 @@
 //! Numbers use the prefix, the zero-padded start, and the suffix.
 //! Index rows carry the page range, the output path, and SHA-256 digests.
 //! Rows are ordered by source name, output path, Bates start, and input SHA-256.
+//! Digests are checked with a second byte count before a row is kept.
 //! Stamping checks the Ed25519 production desk key before it reads the PDF.
 //! Author: Alan Woodyard.
-
-use std::fs;
-use std::path::Path;
 
 use crate::licensing;
 use crate::pdf_engine;
@@ -172,7 +170,7 @@ pub fn manifest_for(
             ));
         }
     }
-    let manifest_sha256 = manifest_digest(&job.config, &rows);
+    let manifest_sha256 = manifest_digest(&job.config, &rows)?;
     Ok(ProductionManifest {
         prefix: job.config.prefix.clone(),
         suffix: job.config.suffix.clone(),
@@ -197,7 +195,7 @@ pub fn verify_manifest(manifest: &ProductionManifest) -> Result<(), DeskError> {
         padding: manifest.padding,
         suffix: manifest.suffix.clone(),
     };
-    let digest = manifest_digest(&config, &manifest.rows);
+    let digest = manifest_digest(&config, &manifest.rows)?;
     if digest != manifest.manifest_sha256 {
         return Err(DeskError::Invalid(
             "Production index digest does not match the rows.".to_string(),
@@ -320,6 +318,26 @@ pub fn stamp_set(
     Ok(ProductionSet { files, manifest })
 }
 
+/// Confirm the row digests against the input and output buffers.
+///
+/// A short read-back fails before the caller writes the stamped file.
+pub fn confirm_index_digests(
+    row: &ProductionIndexRow,
+    input: &[u8],
+    input_read_back: &[u8],
+    output: &[u8],
+    output_read_back: &[u8],
+) -> Result<(), DeskError> {
+    let input_sha256 = super::checked_sha256_read_back(input, input_read_back)?;
+    let output_sha256 = super::checked_sha256_read_back(output, output_read_back)?;
+    if input_sha256 != row.input_sha256 || output_sha256 != row.output_sha256 {
+        return Err(DeskError::Invalid(
+            "Production index digest does not match the files.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn audit_for_stamp(
     row: &ProductionIndexRow,
     actor_id: &str,
@@ -339,15 +357,7 @@ pub fn audit_for_stamp(
 
 pub fn write_stamped_file(path: &str, bytes: &[u8]) -> Result<(), DeskError> {
     validate_output_path(path)?;
-    let output = Path::new(path);
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|err| io_message("create the output folder", err))?;
-        }
-    }
-    fs::write(output, bytes).map_err(|err| io_message("write the stamped PDF", err))?;
-    Ok(())
+    super::commit_local_bytes(path, bytes, bytes)
 }
 
 struct Planned<'a> {
@@ -368,7 +378,7 @@ fn stamp_authorized(
     validate_config(config)?;
     validate_source_name(source_name)?;
     validate_output_path(output_path)?;
-    let input_sha256 = sha256_hex(input);
+    let input_sha256 = super::checked_sha256(input)?;
     let mut document = Document::load_mem(input)
         .map_err(|err| DeskError::Pdf(format!("Could not read the PDF: {err}")))?;
     if document.trailer.has(b"Encrypt") {
@@ -398,7 +408,7 @@ fn stamp_authorized(
 
     let bytes = pdf_engine::save_pdf_bytes(&mut document)
         .map_err(|err| DeskError::Pdf(format!("Could not write the PDF: {err}")))?;
-    let output_sha256 = sha256_hex(&bytes);
+    let output_sha256 = super::checked_sha256(&bytes)?;
     let row = index_row(
         config,
         source_name,
@@ -624,8 +634,8 @@ fn label_number(config: &BatesConfig, label: &str) -> Option<u32> {
     }
 }
 
-fn manifest_digest(config: &BatesConfig, rows: &[ProductionIndexRow]) -> String {
-    sha256_hex(&canonical_manifest_bytes(config, rows))
+fn manifest_digest(config: &BatesConfig, rows: &[ProductionIndexRow]) -> Result<String, DeskError> {
+    super::checked_sha256(&canonical_manifest_bytes(config, rows))
 }
 
 fn validate_config(config: &BatesConfig) -> Result<(), DeskError> {
@@ -691,10 +701,6 @@ fn output_file_name(path: &str) -> &str {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     crate::pdf_engine::sha256_hex(bytes)
-}
-
-fn io_message(action: &str, err: std::io::Error) -> DeskError {
-    DeskError::Pdf(format!("Could not {action}: {err}"))
 }
 
 #[cfg(test)]
@@ -853,6 +859,30 @@ mod tests {
         assert!(contains_bytes(&full.bytes, b"EX000002-R"));
         assert!(contains_bytes(&full.bytes, b"P1"));
         assert!(contains_bytes(&full.bytes, b"P2"));
+        confirm_index_digests(&full.row, &input, &input, &full.bytes, &full.bytes)
+            .expect("digests");
+        let short = &input[..input.len() - 1];
+        let mismatch =
+            confirm_index_digests(&full.row, &input, short, &full.bytes, &full.bytes).unwrap_err();
+        assert_eq!(
+            mismatch.to_string(),
+            format!(
+                "Hashed byte count {}. Read-back byte count {}.",
+                input.len(),
+                short.len()
+            )
+        );
+        let drifted = {
+            let mut row = full.row.clone();
+            row.output_sha256 = "ab".repeat(32);
+            row
+        };
+        let digest_mismatch =
+            confirm_index_digests(&drifted, &input, &input, &full.bytes, &full.bytes).unwrap_err();
+        assert_eq!(
+            digest_mismatch.to_string(),
+            "Production index digest does not match the files."
+        );
 
         let second_page = stamp_pdf_bytes(
             &input,

@@ -72,6 +72,14 @@ where
     Ok(digest)
 }
 
+/// Hash an in-memory buffer and require a second buffer of the same length.
+pub(crate) fn hash_bytes_with_read_back(
+    bytes: &[u8],
+    read_back: &[u8],
+) -> Result<StreamDigest, String> {
+    hash_reader_with_read_back(std::io::Cursor::new(bytes), std::io::Cursor::new(read_back))
+}
+
 /// Hash a file in chunks, then read it again and require the same byte count.
 pub(crate) fn hash_file_sha256(path: &Path) -> Result<StreamDigest, String> {
     let hashed = std::fs::File::open(path).map_err(read_error)?;
@@ -414,6 +422,16 @@ mod tests {
         let empty_first =
             hash_reader_with_read_back(Cursor::new(b""), Cursor::new(&sample[..1])).unwrap_err();
         assert_eq!(empty_first, "Hashed byte count 0. Read-back byte count 1.");
+
+        let slice_mismatch =
+            hash_bytes_with_read_back(sample, &sample[..sample.len() - 1]).unwrap_err();
+        assert_eq!(
+            slice_mismatch,
+            "Hashed byte count 14. Read-back byte count 13."
+        );
+        let slice_match = hash_bytes_with_read_back(sample, sample).unwrap();
+        assert_eq!(slice_match.byte_count, sample.len() as u64);
+        assert_eq!(slice_match.sha256_hex, sha256_hex(sample));
 
         let matched = hash_reader_with_read_back(
             ByteChunks {

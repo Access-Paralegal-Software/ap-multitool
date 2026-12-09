@@ -1,8 +1,10 @@
 //! Court PDF preflight and local OCR text.
 //!
 //! Preflight reads page content on this machine. It counts extractable text and image draws.
+//! It also records structure, page size, margins, fonts, and encryption.
 //! A page with an image and no extractable text is marked as needing OCR.
 //! Local OCR writes caller-supplied page text into an invisible text layer.
+//! The result names the local offline engine and a network call count of zero.
 //! The text must already be on this machine. This module does not contact a recognition service.
 //! Form XObjects are not expanded.
 //! Author: Alan Woodyard.
@@ -17,6 +19,9 @@ use crate::licensing;
 use crate::pdf_engine::{self, XObjectKind};
 
 use super::{ActorRole, AuditEntry, DeskError, ProcessingMode};
+
+const LOCAL_ENGINE_NAME: &str = "local";
+const LOCAL_ENGINE_MODE: &str = "offline";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreflightRequest {
@@ -38,6 +43,13 @@ pub struct PagePreflight {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectionFinding {
+    pub scope: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreflightReport {
     pub document_label: String,
     pub input_sha256: String,
@@ -46,6 +58,7 @@ pub struct PreflightReport {
     pub needs_ocr: bool,
     pub notes: Vec<String>,
     pub pages: Vec<PagePreflight>,
+    pub findings: Vec<InspectionFinding>,
     pub summary: String,
 }
 
@@ -56,6 +69,9 @@ pub struct OcrResult {
     pub pages_recognized: u32,
     pub text_char_count: u32,
     pub extracted_text: String,
+    pub engine_name: String,
+    pub engine_mode: String,
+    pub network_calls: u32,
     pub detail: String,
 }
 
@@ -79,6 +95,15 @@ struct PageScan {
     form_count: u32,
     unresolved: u32,
     needs_ocr: bool,
+    facts: PageFacts,
+}
+
+struct PageFacts {
+    media_width: String,
+    media_height: String,
+    fonts: String,
+    margin: String,
+    under_72: bool,
 }
 
 pub fn authorize_preflight(
@@ -109,6 +134,7 @@ pub fn reserved_preflight_report(input_sha256: &str) -> Result<PreflightReport, 
         needs_ocr: false,
         notes: vec!["Page inspection is a later pass.".to_string()],
         pages: Vec::new(),
+        findings: Vec::new(),
         summary: "Page inspection is a later pass.".to_string(),
     })
 }
@@ -121,6 +147,9 @@ pub fn reserved_ocr_result(input_sha256: &str) -> Result<OcrResult, DeskError> {
         pages_recognized: 0,
         text_char_count: 0,
         extracted_text: String::new(),
+        engine_name: LOCAL_ENGINE_NAME.to_string(),
+        engine_mode: LOCAL_ENGINE_MODE.to_string(),
+        network_calls: 0,
         detail: "OCR is a later pass.".to_string(),
     })
 }
@@ -136,7 +165,7 @@ pub fn inspect_pdf(
         },
         license_key,
     )?;
-    let input_sha256 = pdf_engine::sha256_hex(input);
+    let input_sha256 = super::checked_sha256(input)?;
     let document = load_document(input)?;
     reject_encrypted(&document, "inspected")?;
     let scans = scan_document(&document)?;
@@ -153,6 +182,7 @@ pub fn inspect_pdf(
     let has_text_layer = scans.iter().any(|scan| scan.text_char_count > 0);
     let needs_ocr = scans.iter().any(|scan| scan.needs_ocr);
     let page_count = u32::try_from(scans.len()).unwrap_or(u32::MAX);
+    let findings = inspection_findings(&document, &scans);
     let mut report = PreflightReport {
         document_label: job.document_label,
         input_sha256,
@@ -161,6 +191,7 @@ pub fn inspect_pdf(
         needs_ocr,
         notes,
         pages,
+        findings,
         summary: String::new(),
     };
     report.summary = preflight_summary(&report);
@@ -174,7 +205,7 @@ pub fn apply_local_ocr(
 ) -> Result<OcrPdf, DeskError> {
     super::require_module(license_key, licensing::MODULE_PREFLIGHT_OCR)?;
     let supplied = normalize_page_text(pages)?;
-    let input_sha256 = pdf_engine::sha256_hex(input);
+    let input_sha256 = super::checked_sha256(input)?;
     let mut document = load_document(input)?;
     reject_encrypted(&document, "given a text layer")?;
     let scans = scan_document(&document)?;
@@ -215,10 +246,11 @@ pub fn apply_local_ocr(
             pages_recognized = pages_recognized.saturating_add(1);
         }
     }
-    let output_sha256 = pdf_engine::sha256_hex(&bytes);
+    let output_sha256 = super::checked_sha256(&bytes)?;
     let extracted_text = extracted.join("\n");
+    let network_calls = 0u32;
     let detail = format!(
-        "Local OCR report\nInput SHA-256: {input_sha256}\nOutput SHA-256: {output_sha256}\nPages recognized: {pages_recognized}\nText characters: {text_char_count}"
+        "Local OCR report\nInput SHA-256: {input_sha256}\nOutput SHA-256: {output_sha256}\nPages recognized: {pages_recognized}\nText characters: {text_char_count}\nEngine: {LOCAL_ENGINE_NAME}\nMode: {LOCAL_ENGINE_MODE}\nNetwork calls: {network_calls}"
     );
     Ok(OcrPdf {
         bytes,
@@ -228,6 +260,9 @@ pub fn apply_local_ocr(
             pages_recognized,
             text_char_count,
             extracted_text,
+            engine_name: LOCAL_ENGINE_NAME.to_string(),
+            engine_mode: LOCAL_ENGINE_MODE.to_string(),
+            network_calls,
             detail,
         },
     })
@@ -376,6 +411,7 @@ fn scan_page(
         }
     }
     let needs_ocr = text_char_count == 0 && image_count + form_count + unresolved > 0;
+    let facts = measure_page(document, page_id, &operations)?;
     Ok(PageScan {
         page: page_number,
         text,
@@ -384,7 +420,626 @@ fn scan_page(
         form_count,
         unresolved,
         needs_ocr,
+        facts,
     })
+}
+
+fn inspection_findings(document: &Document, scans: &[PageScan]) -> Vec<InspectionFinding> {
+    let mut findings = vec![
+        InspectionFinding {
+            scope: "document".to_string(),
+            kind: "structure".to_string(),
+            detail: structure_detail(document, scans.len()),
+        },
+        InspectionFinding {
+            scope: "document".to_string(),
+            kind: "encryption".to_string(),
+            detail: if document.trailer.has(b"Encrypt") {
+                "present".to_string()
+            } else {
+                "none".to_string()
+            },
+        },
+    ];
+    for scan in scans {
+        let scope = format!("page-{}", scan.page);
+        findings.push(InspectionFinding {
+            scope: scope.clone(),
+            kind: "page".to_string(),
+            detail: format!("{} by {}", scan.facts.media_width, scan.facts.media_height),
+        });
+        findings.push(InspectionFinding {
+            scope: scope.clone(),
+            kind: "font".to_string(),
+            detail: scan.facts.fonts.clone(),
+        });
+        findings.push(InspectionFinding {
+            scope: scope.clone(),
+            kind: "margin".to_string(),
+            detail: scan.facts.margin.clone(),
+        });
+        if scan.facts.under_72 {
+            findings.push(InspectionFinding {
+                scope,
+                kind: "margin".to_string(),
+                detail: "under 72 points".to_string(),
+            });
+        }
+    }
+    findings
+}
+
+fn structure_detail(document: &Document, page_count: usize) -> String {
+    match page_tree_count(document) {
+        Some(count) if count == page_count as i64 => {
+            format!("Catalog and page tree agree. Pages: {page_count}.")
+        }
+        Some(count) => format!("Page tree count {count} does not match {page_count} pages."),
+        None => "Catalog or page tree is missing.".to_string(),
+    }
+}
+
+fn page_tree_count(document: &Document) -> Option<i64> {
+    let root_id = document.trailer.get(b"Root").ok()?.as_reference().ok()?;
+    let catalog = document.get_object(root_id).ok()?.as_dict().ok()?;
+    let pages_id = catalog.get(b"Pages").ok()?.as_reference().ok()?;
+    let pages = document.get_object(pages_id).ok()?.as_dict().ok()?;
+    match pages.get(b"Count").ok()? {
+        Object::Integer(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn measure_page(
+    document: &Document,
+    page_id: ObjectId,
+    operations: &[Operation],
+) -> Result<PageFacts, DeskError> {
+    let media = media_box(document, page_id)?;
+    let (margin, under_72) = margin_detail(media, document, page_id, operations);
+    Ok(PageFacts {
+        media_width: format_points(media[2] - media[0]),
+        media_height: format_points(media[3] - media[1]),
+        fonts: font_detail(document, page_id),
+        margin,
+        under_72,
+    })
+}
+
+fn media_box(document: &Document, mut page_id: ObjectId) -> Result<[f32; 4], DeskError> {
+    for _ in 0..8 {
+        let dict = document
+            .get_object(page_id)
+            .map_err(|_| media_error())?
+            .as_dict()
+            .map_err(|_| media_error())?
+            .clone();
+        if let Ok(value) = dict.get(b"MediaBox") {
+            return read_rect(document, value);
+        }
+        let Some(parent) = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|object| object.as_reference().ok())
+        else {
+            break;
+        };
+        page_id = parent;
+    }
+    Err(media_error())
+}
+
+fn read_rect(document: &Document, object: &Object) -> Result<[f32; 4], DeskError> {
+    let items = match object {
+        Object::Array(items) => items.clone(),
+        Object::Reference(id) => document
+            .get_object(*id)
+            .map_err(|_| media_error())?
+            .as_array()
+            .map_err(|_| media_error())?
+            .clone(),
+        _ => return Err(media_error()),
+    };
+    if items.len() != 4 {
+        return Err(media_error());
+    }
+    let mut rect = [0.0; 4];
+    for (index, item) in items.iter().enumerate() {
+        rect[index] = rect_number(item).ok_or_else(media_error)?;
+    }
+    Ok(rect)
+}
+
+fn media_error() -> DeskError {
+    DeskError::Pdf("Page media box is missing.".to_string())
+}
+
+fn font_detail(document: &Document, page_id: ObjectId) -> String {
+    let Some(resources) = pdf_engine::page_resource_dict(document, page_id) else {
+        return "none".to_string();
+    };
+    let Ok(font_obj) = resources.get(b"Font") else {
+        return "none".to_string();
+    };
+    let fonts = match font_obj {
+        Object::Dictionary(dict) => dict.clone(),
+        Object::Reference(id) => match document.get_object(*id).and_then(Object::as_dict) {
+            Ok(dict) => dict.clone(),
+            Err(_) => return "none".to_string(),
+        },
+        _ => return "none".to_string(),
+    };
+    let mut labels = Vec::new();
+    for (key, value) in fonts.iter() {
+        let Some(dict) = resolve_dict(document, value) else {
+            continue;
+        };
+        let base = dict
+            .get(b"BaseFont")
+            .ok()
+            .and_then(name_of)
+            .unwrap_or_else(|| String::from_utf8_lossy(key).into_owned());
+        let kind = if font_embedded(document, dict) {
+            "embedded"
+        } else if standard_font(&base) {
+            "standard"
+        } else {
+            "unembedded"
+        };
+        labels.push(format!("{base} {kind}"));
+    }
+    labels.sort();
+    if labels.is_empty() {
+        "none".to_string()
+    } else {
+        labels.join(", ")
+    }
+}
+
+fn font_embedded(document: &Document, dict: &Dictionary) -> bool {
+    let Ok(value) = dict.get(b"FontDescriptor") else {
+        return false;
+    };
+    let Some(descriptor) = resolve_dict(document, value) else {
+        return false;
+    };
+    descriptor.get(b"FontFile").is_ok()
+        || descriptor.get(b"FontFile2").is_ok()
+        || descriptor.get(b"FontFile3").is_ok()
+}
+
+fn standard_font(name: &str) -> bool {
+    matches!(
+        name,
+        "Courier"
+            | "Courier-Bold"
+            | "Courier-Oblique"
+            | "Courier-BoldOblique"
+            | "Helvetica"
+            | "Helvetica-Bold"
+            | "Helvetica-Oblique"
+            | "Helvetica-BoldOblique"
+            | "Times-Roman"
+            | "Times-Bold"
+            | "Times-Italic"
+            | "Times-BoldItalic"
+            | "Symbol"
+            | "ZapfDingbats"
+    )
+}
+
+fn resolve_dict<'a>(document: &'a Document, object: &'a Object) -> Option<&'a Dictionary> {
+    match object {
+        Object::Dictionary(dict) => Some(dict),
+        Object::Reference(id) => document.get_object(*id).ok()?.as_dict().ok(),
+        _ => None,
+    }
+}
+
+fn name_of(object: &Object) -> Option<String> {
+    match object {
+        Object::Name(bytes) | Object::String(bytes, _) => String::from_utf8(bytes.clone()).ok(),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct DrawState {
+    ctm: [f32; 6],
+    x: f32,
+    y: f32,
+    line_x: f32,
+    line_y: f32,
+    scale_x: f32,
+    scale_y: f32,
+    font_size: f32,
+    leading: f32,
+    char_spacing: f32,
+    word_spacing: f32,
+    scale_percent: f32,
+    rotated: bool,
+}
+
+struct Bounds {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    any: bool,
+}
+
+fn margin_detail(
+    media: [f32; 4],
+    document: &Document,
+    page_id: ObjectId,
+    operations: &[Operation],
+) -> (String, bool) {
+    let mut state = DrawState::identity();
+    let mut stack = Vec::new();
+    let mut bounds = Bounds {
+        min_x: 0.0,
+        min_y: 0.0,
+        max_x: 0.0,
+        max_y: 0.0,
+        any: false,
+    };
+    let mut complex = false;
+    let mut unmeasured = false;
+    for operation in operations {
+        match operation.operator.as_str() {
+            "q" => stack.push(state.clone()),
+            "Q" => {
+                if let Some(previous) = stack.pop() {
+                    state = previous;
+                }
+            }
+            "cm" => {
+                if let Some(nums) = six_numbers(operation) {
+                    state.ctm = concat_cm(
+                        [nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]],
+                        state.ctm,
+                    );
+                } else {
+                    unmeasured = true;
+                }
+            }
+            "BT" => {
+                state.x = 0.0;
+                state.y = 0.0;
+                state.line_x = 0.0;
+                state.line_y = 0.0;
+                state.scale_x = 1.0;
+                state.scale_y = 1.0;
+                state.rotated = false;
+            }
+            "Tm" => {
+                if let Some(nums) = six_numbers(operation) {
+                    apply_tm(
+                        &mut state, nums[0], nums[1], nums[2], nums[3], nums[4], nums[5],
+                    );
+                } else {
+                    unmeasured = true;
+                }
+            }
+            "Td" => {
+                if let Some(nums) = two_numbers(operation) {
+                    apply_td(&mut state, nums[0], nums[1]);
+                } else {
+                    unmeasured = true;
+                }
+            }
+            "TD" => {
+                if let Some(nums) = two_numbers(operation) {
+                    state.leading = -nums[1];
+                    apply_td(&mut state, nums[0], nums[1]);
+                } else {
+                    unmeasured = true;
+                }
+            }
+            "T*" => apply_t_star(&mut state),
+            "Tf" => {
+                if let Some(size) = operation.operands.get(1).and_then(rect_number) {
+                    state.font_size = size;
+                }
+            }
+            "Tc" => {
+                if let Some(nums) = one_number(operation) {
+                    state.char_spacing = nums;
+                }
+            }
+            "Tw" => {
+                if let Some(nums) = one_number(operation) {
+                    state.word_spacing = nums;
+                }
+            }
+            "Tz" => {
+                if let Some(nums) = one_number(operation) {
+                    state.scale_percent = nums;
+                }
+            }
+            "TL" => {
+                if let Some(nums) = one_number(operation) {
+                    state.leading = nums;
+                }
+            }
+            "Tj" | "TJ" | "'" | "\"" => match shown_text(operation, &mut state) {
+                Ok((bytes, adjustments)) => {
+                    let raw = run_width(&state, &bytes, adjustments);
+                    include_text(&mut bounds, &state, raw, &mut complex);
+                    state.x += state.scale_x * raw;
+                }
+                Err(_) => unmeasured = true,
+            },
+            "Do" => match operation.operands.first().and_then(draw_name) {
+                Some(name) => match pdf_engine::xobject_kind(document, page_id, &name) {
+                    XObjectKind::Image(_) => include_image(&mut bounds, &state.ctm, &mut complex),
+                    _ => unmeasured = true,
+                },
+                None => unmeasured = true,
+            },
+            "BI" => unmeasured = true,
+            _ => {}
+        }
+    }
+    if complex {
+        return ("complex text placement".to_string(), false);
+    }
+    if !bounds.any {
+        if unmeasured {
+            return ("unmeasured drawing".to_string(), false);
+        }
+        return ("no drawn content".to_string(), false);
+    }
+    let left = bounds.min_x - media[0];
+    let bottom = bounds.min_y - media[1];
+    let right = media[2] - bounds.max_x;
+    let top = media[3] - bounds.max_y;
+    let under_72 = [left, bottom, right, top]
+        .iter()
+        .any(|value| points_milli(*value) < 720000);
+    (
+        format!(
+            "left {} bottom {} right {} top {}",
+            format_points(left),
+            format_points(bottom),
+            format_points(right),
+            format_points(top)
+        ),
+        under_72,
+    )
+}
+
+fn include_text(bounds: &mut Bounds, state: &DrawState, raw: f32, complex: &mut bool) {
+    if state.rotated
+        || !axis_aligned(&state.ctm)
+        || state.ctm[0] < 0.0
+        || state.ctm[3] < 0.0
+        || state.scale_x < 0.0
+        || state.scale_y < 0.0
+    {
+        *complex = true;
+        return;
+    }
+    let (origin_x, origin_y) = map_point(state.ctm, state.x, state.y);
+    let width = (state.ctm[0] * state.scale_x * raw).abs().max(0.01);
+    let height = (state.ctm[3] * state.scale_y * state.font_size)
+        .abs()
+        .max(0.01);
+    let descent = height * 0.2;
+    bounds.include(
+        origin_x,
+        origin_y - descent,
+        origin_x + width,
+        origin_y + height,
+    );
+}
+
+fn include_image(bounds: &mut Bounds, ctm: &[f32; 6], complex: &mut bool) {
+    if !axis_aligned(ctm) {
+        *complex = true;
+        return;
+    }
+    let corners = [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+    let mapped = corners.map(|(x, y)| map_point(*ctm, x, y));
+    let min_x = mapped.iter().map(|point| point.0).fold(f32::MAX, f32::min);
+    let max_x = mapped.iter().map(|point| point.0).fold(f32::MIN, f32::max);
+    let min_y = mapped.iter().map(|point| point.1).fold(f32::MAX, f32::min);
+    let max_y = mapped.iter().map(|point| point.1).fold(f32::MIN, f32::max);
+    bounds.include(min_x, min_y, max_x, max_y);
+}
+
+impl Bounds {
+    fn include(&mut self, min_x: f32, min_y: f32, max_x: f32, max_y: f32) {
+        if !self.any {
+            self.min_x = min_x;
+            self.min_y = min_y;
+            self.max_x = max_x;
+            self.max_y = max_y;
+            self.any = true;
+            return;
+        }
+        self.min_x = self.min_x.min(min_x);
+        self.min_y = self.min_y.min(min_y);
+        self.max_x = self.max_x.max(max_x);
+        self.max_y = self.max_y.max(max_y);
+    }
+}
+
+impl DrawState {
+    fn identity() -> Self {
+        Self {
+            ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            x: 0.0,
+            y: 0.0,
+            line_x: 0.0,
+            line_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            font_size: 12.0,
+            leading: 0.0,
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            scale_percent: 100.0,
+            rotated: false,
+        }
+    }
+}
+
+fn apply_td(state: &mut DrawState, tx: f32, ty: f32) {
+    state.line_x += tx * state.scale_x;
+    state.line_y += ty * state.scale_y;
+    state.x = state.line_x;
+    state.y = state.line_y;
+}
+
+fn apply_t_star(state: &mut DrawState) {
+    apply_td(state, 0.0, -state.leading);
+}
+
+fn apply_tm(state: &mut DrawState, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) {
+    state.rotated = b.abs() > 0.001 || c.abs() > 0.001;
+    state.scale_x = a;
+    state.scale_y = d;
+    state.x = e;
+    state.y = f;
+    state.line_x = e;
+    state.line_y = f;
+}
+
+fn run_width(state: &DrawState, bytes: &[u8], adjustments: f32) -> f32 {
+    let mut raw = adjustments;
+    for byte in bytes {
+        raw += 0.5 * state.font_size + state.char_spacing;
+        if *byte == b' ' {
+            raw += state.word_spacing;
+        }
+    }
+    raw * state.scale_percent / 100.0
+}
+
+fn shown_text(operation: &Operation, state: &mut DrawState) -> Result<(Vec<u8>, f32), ()> {
+    match operation.operator.as_str() {
+        "Tj" => Ok((first_string(operation)?, 0.0)),
+        "'" => {
+            apply_t_star(state);
+            Ok((first_string(operation)?, 0.0))
+        }
+        "\"" => {
+            let word = operation.operands.first().and_then(rect_number).ok_or(())?;
+            let char_spacing = operation.operands.get(1).and_then(rect_number).ok_or(())?;
+            state.word_spacing = word;
+            state.char_spacing = char_spacing;
+            apply_t_star(state);
+            let bytes = operation
+                .operands
+                .get(2)
+                .and_then(string_bytes)
+                .ok_or(())?
+                .to_vec();
+            Ok((bytes, 0.0))
+        }
+        "TJ" => {
+            let items = match operation.operands.first() {
+                Some(Object::Array(items)) => items,
+                _ => return Err(()),
+            };
+            let mut bytes = Vec::new();
+            let mut adjustments = 0.0;
+            for item in items {
+                if let Some(shown) = string_bytes(item) {
+                    bytes.extend_from_slice(shown);
+                } else if let Some(value) = rect_number(item) {
+                    adjustments += -value / 1000.0 * state.font_size;
+                } else {
+                    return Err(());
+                }
+            }
+            Ok((bytes, adjustments))
+        }
+        _ => Err(()),
+    }
+}
+
+fn first_string(operation: &Operation) -> Result<Vec<u8>, ()> {
+    operation
+        .operands
+        .first()
+        .and_then(string_bytes)
+        .map(|bytes| bytes.to_vec())
+        .ok_or(())
+}
+
+fn six_numbers(operation: &Operation) -> Option<[f32; 6]> {
+    if operation.operands.len() < 6 {
+        return None;
+    }
+    let mut nums = [0.0; 6];
+    for (index, operand) in operation.operands.iter().take(6).enumerate() {
+        nums[index] = rect_number(operand)?;
+    }
+    Some(nums)
+}
+
+fn two_numbers(operation: &Operation) -> Option<[f32; 2]> {
+    let first = operation.operands.first().and_then(rect_number)?;
+    let second = operation.operands.get(1).and_then(rect_number)?;
+    Some([first, second])
+}
+
+fn one_number(operation: &Operation) -> Option<f32> {
+    operation.operands.first().and_then(rect_number)
+}
+
+fn axis_aligned(ctm: &[f32; 6]) -> bool {
+    ctm[1].abs() <= 0.001 && ctm[2].abs() <= 0.001
+}
+
+fn concat_cm(cm: [f32; 6], ctm: [f32; 6]) -> [f32; 6] {
+    let [a1, b1, c1, d1, e1, f1] = cm;
+    let [a2, b2, c2, d2, e2, f2] = ctm;
+    [
+        a1 * a2 + c1 * b2,
+        b1 * a2 + d1 * b2,
+        a1 * c2 + c1 * d2,
+        b1 * c2 + d1 * d2,
+        a1 * e2 + c1 * f2 + e1,
+        b1 * e2 + d1 * f2 + f1,
+    ]
+}
+
+fn map_point(ctm: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+    let [a, b, c, d, e, f] = ctm;
+    (a * x + c * y + e, b * x + d * y + f)
+}
+
+fn points_milli(value: f32) -> i64 {
+    (value * 10000.0).round() as i64
+}
+
+fn format_points(value: f32) -> String {
+    let scaled = points_milli(value);
+    let negative = scaled < 0;
+    let scaled = scaled.unsigned_abs();
+    let whole = scaled / 10000;
+    let frac = scaled % 10000;
+    if negative {
+        format!("-{whole}.{frac:04}")
+    } else {
+        format!("{whole}.{frac:04}")
+    }
+}
+
+fn rect_number(object: &Object) -> Option<f32> {
+    match object {
+        Object::Integer(value) => Some(*value as f32),
+        Object::Real(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn draw_name(object: &Object) -> Option<String> {
+    let bytes = object.as_name().ok()?;
+    String::from_utf8(bytes.to_vec()).ok()
 }
 
 fn page_note(scan: &PageScan) -> String {
@@ -691,6 +1346,9 @@ mod tests {
         assert_eq!(ocr.pages_recognized, 0);
         assert_eq!(ocr.detail, "OCR is a later pass.");
         assert_eq!(ocr.extracted_text, "");
+        assert_eq!(ocr.engine_name, "local");
+        assert_eq!(ocr.engine_mode, "offline");
+        assert_eq!(ocr.network_calls, 0);
         assert_eq!(MODULE_PREFLIGHT_OCR, "preflight_ocr");
         assert_eq!(
             authorize_preflight(
@@ -703,5 +1361,87 @@ mod tests {
             .to_string(),
             "Document label must be 1 to 256 characters."
         );
+    }
+
+    #[test]
+    fn inspect_records_structure_page_margin_font_and_encryption() {
+        let input = letter_pdf("BT /F1 12 Tf 72 720 Td (Hello) Tj ET");
+        let report = inspect_pdf(&input, "motion.pdf", EVAL_KEY_UNEXPIRED).expect("inspect");
+        let again = inspect_pdf(&input, "motion.pdf", EVAL_KEY_UNEXPIRED).expect("again");
+        assert_eq!(again.findings, report.findings);
+        assert_eq!(
+            finding(&report, "document", "structure"),
+            "Catalog and page tree agree. Pages: 1."
+        );
+        assert_eq!(finding(&report, "document", "encryption"), "none");
+        assert_eq!(finding(&report, "page-1", "page"), "612.0000 by 792.0000");
+        assert_eq!(finding(&report, "page-1", "font"), "Helvetica standard");
+        let margin = finding(&report, "page-1", "margin");
+        assert!(margin.starts_with("left 72.0000 bottom "));
+        assert!(margin.contains(" right 510.0000 top 60.0000"));
+        assert!(report.findings.iter().any(|item| {
+            item.scope == "page-1" && item.kind == "margin" && item.detail == "under 72 points"
+        }));
+
+        let recognized = apply_local_ocr(&input, EVAL_KEY_UNEXPIRED, &[]).expect("ocr");
+        assert_eq!(recognized.result.engine_name, "local");
+        assert_eq!(recognized.result.engine_mode, "offline");
+        assert_eq!(recognized.result.network_calls, 0);
+        assert!(recognized.result.detail.contains("Engine: local"));
+        assert!(recognized.result.detail.contains("Mode: offline"));
+        assert!(recognized.result.detail.contains("Network calls: 0"));
+        assert!(!recognized.result.detail.contains("http"));
+    }
+
+    fn finding<'a>(report: &'a PreflightReport, scope: &str, kind: &str) -> &'a str {
+        report
+            .findings
+            .iter()
+            .find(|item| item.scope == scope && item.kind == kind)
+            .map(|item| item.detail.as_str())
+            .expect("finding")
+    }
+
+    fn letter_pdf(content: &str) -> Vec<u8> {
+        let mut document = Document::with_version("1.4");
+        let pages_id = document.new_object_id();
+        let page_id = document.new_object_id();
+        let font_id = document.add_object(lopdf::dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica"
+        });
+        let content_id = document.add_object(lopdf::Stream::new(
+            lopdf::dictionary!(),
+            content.as_bytes().to_vec(),
+        ));
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        let mut page = Dictionary::new();
+        page.set("Type", "Page");
+        page.set("Parent", Object::Reference(pages_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![0.into(), 0.into(), 612.into(), 792.into()]),
+        );
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", Object::Dictionary(resources));
+        document.set_object(page_id, page);
+        let mut pages = Dictionary::new();
+        pages.set("Type", "Pages");
+        pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        pages.set("Count", 1);
+        document.set_object(pages_id, pages);
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", "Catalog");
+        catalog.set("Pages", Object::Reference(pages_id));
+        let catalog_id = document.add_object(catalog);
+        document.trailer.set("Root", Object::Reference(catalog_id));
+        document.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("sample pdf");
+        bytes
     }
 }
