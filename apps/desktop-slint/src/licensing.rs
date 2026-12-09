@@ -1,3 +1,9 @@
+//! Offline license checks for the desktop workstation.
+//!
+//! Entitlement payloads are JSON bytes signed with Ed25519.
+//! Verification uses the compiled public key and does not open a socket.
+//! Author: Alan Woodyard.
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -120,8 +126,11 @@ impl LicenseManager {
         };
 
         let json = serde_json::to_string_pretty(&cache).map_err(|e| e.to_string())?;
-        fs::write(&self.cache_path, json)
+        let written = json.len() as u64;
+        fs::write(&self.cache_path, &json)
             .map_err(|e| format!("Could not save the license file: {e}"))?;
+        let digest = crate::pdf_engine::hash_file_sha256(&self.cache_path)?;
+        confirm_saved_byte_count(digest.byte_count, written)?;
         Ok(badge_for(&claims))
     }
 
@@ -137,39 +146,8 @@ pub fn validate_offline_key(key: &str) -> Result<OfflineKeyClaims, String> {
     }
 
     let decoded = decode_base32(&compact).map_err(|_| "License key is not valid.".to_string())?;
-    let dot = decoded
-        .iter()
-        .position(|byte| *byte == b'.')
-        .ok_or_else(|| "License key is not valid.".to_string())?;
-    let payload = &decoded[..dot];
-    let sig = &decoded[dot + 1..];
-    if sig.len() != 64 || !verify_ed25519(payload, sig) {
-        return Err("License key is not valid.".to_string());
-    }
-
-    let parsed: KeyPayload =
-        serde_json::from_slice(payload).map_err(|_| "License key is not valid.".to_string())?;
-    if parsed.v != 1 {
-        return Err("License key is not valid.".to_string());
-    }
-    if !matches!(parsed.key_type.as_str(), "trial" | "founder" | "commercial") {
-        return Err("License key is not valid.".to_string());
-    }
-    if parsed.seat.is_empty() || parsed.seat.len() > 64 || !seat_chars_ok(&parsed.seat) {
-        return Err("License key is not valid.".to_string());
-    }
-
-    let expires_on = NaiveDate::parse_from_str(&parsed.exp, "%Y-%m-%d")
-        .map_err(|_| "License key is not valid.".to_string())?;
-    if Utc::now().date_naive() > expires_on {
-        return Err("License key expired.".to_string());
-    }
-
-    Ok(OfflineKeyClaims {
-        seat: parsed.seat,
-        key_type: parsed.key_type,
-        expires_on,
-    })
+    let (payload, signature) = split_signed_token(&decoded)?;
+    verify_entitlement_payload(payload, signature)
 }
 
 /// Authorize the local production desk from a v1.0.1 Ed25519 key.
@@ -185,6 +163,16 @@ pub fn authorize_production_desk(key: &str) -> Result<ProductionDeskEntitlement,
             .map(|module_id| (*module_id).to_string())
             .collect(),
     })
+}
+
+fn confirm_saved_byte_count(hashed_count: u64, written: u64) -> Result<(), String> {
+    if hashed_count == written {
+        Ok(())
+    } else {
+        Err(format!(
+            "Could not save the license file. Hashed byte count {hashed_count}. Written byte count {written}."
+        ))
+    }
 }
 
 fn badge_for(claims: &OfflineKeyClaims) -> String {
@@ -212,14 +200,82 @@ pub(crate) fn license_public_key() -> &'static [u8; 32] {
     &ED25519_PUBLIC_KEY
 }
 
-fn verify_ed25519(message: &[u8], signature: &[u8]) -> bool {
+fn split_signed_token(decoded: &[u8]) -> Result<(&[u8], &[u8]), String> {
+    let dot = decoded
+        .iter()
+        .position(|byte| *byte == b'.')
+        .ok_or_else(|| "License key is not valid.".to_string())?;
+    let payload = &decoded[..dot];
+    let signature = &decoded[dot + 1..];
+    if payload.is_empty() || signature.len() != 64 {
+        return Err("License key is not valid.".to_string());
+    }
+    Ok((payload, signature))
+}
+
+/// Check an entitlement payload with the compiled Ed25519 public key.
+///
+/// The message is the JSON bytes. The signature is 64 bytes.
+pub(crate) fn verify_entitlement_payload(
+    message: &[u8],
+    signature: &[u8],
+) -> Result<OfflineKeyClaims, String> {
+    verify_entitlement_payload_with_key(message, signature, &ED25519_PUBLIC_KEY)
+}
+
+/// Check an entitlement payload with one Ed25519 public key.
+///
+/// A passing signature still has to parse as a v1 trial, founder, or commercial seat.
+pub(crate) fn verify_entitlement_payload_with_key(
+    message: &[u8],
+    signature: &[u8],
+    public_key: &[u8; 32],
+) -> Result<OfflineKeyClaims, String> {
+    if !verify_ed25519_with_key(message, signature, public_key) {
+        return Err("License key is not valid.".to_string());
+    }
+    parse_entitlement_claims(message)
+}
+
+/// Offline Ed25519 verify. A signature of any length other than 64 bytes fails.
+pub(crate) fn verify_ed25519_with_key(
+    message: &[u8],
+    signature: &[u8],
+    public_key: &[u8; 32],
+) -> bool {
     let Ok(signature) = Signature::from_slice(signature) else {
         return false;
     };
-    let Ok(public_key) = VerifyingKey::from_bytes(&ED25519_PUBLIC_KEY) else {
+    let Ok(public_key) = VerifyingKey::from_bytes(public_key) else {
         return false;
     };
     public_key.verify(message, &signature).is_ok()
+}
+
+fn parse_entitlement_claims(payload: &[u8]) -> Result<OfflineKeyClaims, String> {
+    let parsed: KeyPayload =
+        serde_json::from_slice(payload).map_err(|_| "License key is not valid.".to_string())?;
+    if parsed.v != 1 {
+        return Err("License key is not valid.".to_string());
+    }
+    if !matches!(parsed.key_type.as_str(), "trial" | "founder" | "commercial") {
+        return Err("License key is not valid.".to_string());
+    }
+    if parsed.seat.is_empty() || parsed.seat.len() > 64 || !seat_chars_ok(&parsed.seat) {
+        return Err("License key is not valid.".to_string());
+    }
+
+    let expires_on = NaiveDate::parse_from_str(&parsed.exp, "%Y-%m-%d")
+        .map_err(|_| "License key is not valid.".to_string())?;
+    if Utc::now().date_naive() > expires_on {
+        return Err("License key expired.".to_string());
+    }
+
+    Ok(OfflineKeyClaims {
+        seat: parsed.seat,
+        key_type: parsed.key_type,
+        expires_on,
+    })
 }
 
 fn decode_base32(input: &str) -> Result<Vec<u8>, ()> {
@@ -304,6 +360,10 @@ mod tests {
             .activate_offline_key(EVAL_KEY_UNEXPIRED)
             .expect("activate");
         assert_eq!(badge, "Evaluation license active.");
+        let saved = fs::read(&path).unwrap();
+        let digest = crate::pdf_engine::hash_file_sha256(&path).unwrap();
+        assert_eq!(digest.byte_count, saved.len() as u64);
+        assert_eq!(digest.sha256_hex, crate::pdf_engine::sha256_hex(&saved));
         let (active, text) = mgr.verify_offline();
         assert!(active);
         assert_eq!(text, "Evaluation license active.");
@@ -350,5 +410,163 @@ mod tests {
             authorize_production_desk("not-a-key").unwrap_err(),
             "License key is not valid."
         );
+    }
+
+    #[test]
+    fn saved_license_reports_a_byte_count_mismatch() {
+        use std::io::Cursor;
+
+        let read_back = crate::pdf_engine::hash_reader_with_read_back(
+            Cursor::new(b"local-license"),
+            Cursor::new(b"local-licens"),
+        )
+        .unwrap_err();
+        assert_eq!(read_back, "Hashed byte count 13. Read-back byte count 12.");
+        assert_eq!(
+            confirm_saved_byte_count(13, 12).unwrap_err(),
+            "Could not save the license file. Hashed byte count 13. Written byte count 12."
+        );
+
+        let digest = crate::pdf_engine::hash_reader_with_read_back(
+            Cursor::new(b"local-license"),
+            Cursor::new(b"local-license"),
+        )
+        .unwrap();
+        assert_eq!(digest.byte_count, 13);
+        confirm_saved_byte_count(digest.byte_count, 13).unwrap();
+    }
+
+    #[test]
+    fn entitlement_payload_accepts_trial_founder_and_commercial() {
+        for key_type in ["trial", "founder", "commercial"] {
+            let (message, signature, public_key) = signed_claims(key_type, "2027-11-01");
+            assert!(verify_ed25519_with_key(&message, &signature, &public_key));
+            let claims = verify_entitlement_payload_with_key(&message, &signature, &public_key)
+                .expect("signed claims");
+            assert_eq!(claims.key_type, key_type);
+            assert_eq!(claims.seat, "ALPHA-01");
+            assert_eq!(
+                claims.expires_on,
+                NaiveDate::from_ymd_opt(2027, 11, 1).unwrap()
+            );
+        }
+
+        let (expired_message, expired_signature, public_key) =
+            signed_claims("founder", "2020-01-01");
+        assert!(verify_ed25519_with_key(
+            &expired_message,
+            &expired_signature,
+            &public_key
+        ));
+        assert_eq!(
+            verify_entitlement_payload_with_key(&expired_message, &expired_signature, &public_key)
+                .unwrap_err(),
+            "License key expired."
+        );
+
+        let (staff_message, staff_signature, public_key) = signed_claims("staff", "2027-11-01");
+        assert!(verify_ed25519_with_key(
+            &staff_message,
+            &staff_signature,
+            &public_key
+        ));
+        assert_eq!(
+            verify_entitlement_payload_with_key(&staff_message, &staff_signature, &public_key)
+                .unwrap_err(),
+            "License key is not valid."
+        );
+    }
+
+    #[test]
+    fn entitlement_payload_accepts_a_valid_signature() {
+        let (message, signature, public_key) = signed_trial_payload();
+        assert!(verify_ed25519_with_key(&message, &signature, &public_key));
+        let claims = verify_entitlement_payload_with_key(&message, &signature, &public_key)
+            .expect("valid payload");
+        assert_eq!(claims.seat, "ALPHA-01");
+        assert_eq!(claims.key_type, "trial");
+        assert_eq!(
+            claims.expires_on,
+            NaiveDate::from_ymd_opt(2027, 11, 1).unwrap()
+        );
+
+        let (fixture_message, fixture_signature) = fixture_parts(EVAL_KEY_UNEXPIRED);
+        let fixture = verify_entitlement_payload(&fixture_message, &fixture_signature)
+            .expect("fixture payload");
+        assert_eq!(fixture.seat, "ALPHA-01");
+        assert_eq!(fixture.key_type, "trial");
+        assert!(verify_ed25519_with_key(
+            &fixture_message,
+            &fixture_signature,
+            license_public_key()
+        ));
+    }
+
+    #[test]
+    fn entitlement_payload_rejects_an_invalid_signature() {
+        let (message, signature, public_key) = signed_trial_payload();
+        let mut flipped = signature;
+        flipped[0] ^= 0x01;
+        assert!(!verify_ed25519_with_key(&message, &flipped, &public_key));
+        assert_eq!(
+            verify_entitlement_payload_with_key(&message, &flipped, &public_key).unwrap_err(),
+            "License key is not valid."
+        );
+        assert_eq!(
+            verify_entitlement_payload_with_key(&message, &signature[..32], &public_key)
+                .unwrap_err(),
+            "License key is not valid."
+        );
+        assert_eq!(
+            verify_entitlement_payload(&message, &signature).unwrap_err(),
+            "License key is not valid."
+        );
+    }
+
+    #[test]
+    fn entitlement_payload_rejects_a_tampered_message() {
+        let (message, signature, public_key) = signed_trial_payload();
+        let mut tampered = message.clone();
+        let seat = tampered
+            .iter()
+            .position(|byte| *byte == b'A')
+            .expect("seat");
+        tampered[seat] = b'B';
+        assert!(!verify_ed25519_with_key(&tampered, &signature, &public_key));
+        assert_eq!(
+            verify_entitlement_payload_with_key(&tampered, &signature, &public_key).unwrap_err(),
+            "License key is not valid."
+        );
+
+        let (fixture_message, fixture_signature) = fixture_parts(EVAL_KEY_UNEXPIRED);
+        let mut fixture_tampered = fixture_message;
+        fixture_tampered[0] ^= 0x01;
+        assert_eq!(
+            verify_entitlement_payload(&fixture_tampered, &fixture_signature).unwrap_err(),
+            "License key is not valid."
+        );
+    }
+
+    fn signed_trial_payload() -> (Vec<u8>, [u8; 64], [u8; 32]) {
+        signed_claims("trial", "2027-11-01")
+    }
+
+    fn signed_claims(key_type: &str, exp: &str) -> (Vec<u8>, [u8; 64], [u8; 32]) {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let signing = SigningKey::from_bytes(&[0x11; 32]);
+        let message = format!(
+            r#"{{"exp":"{exp}","iat":"2026-12-01","seat":"ALPHA-01","type":"{key_type}","v":1}}"#
+        )
+        .into_bytes();
+        let signature = signing.sign(&message).to_bytes();
+        let public_key = signing.verifying_key().to_bytes();
+        (message, signature, public_key)
+    }
+
+    fn fixture_parts(key: &str) -> (Vec<u8>, Vec<u8>) {
+        let decoded = decode_base32(&normalize_key_text(key)).expect("base32");
+        let (payload, signature) = split_signed_token(&decoded).expect("split");
+        (payload.to_vec(), signature.to_vec())
     }
 }

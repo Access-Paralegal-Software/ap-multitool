@@ -1,13 +1,108 @@
+//! PDF helpers and SHA-256 file digests for the desktop workstation.
+//!
+//! Streaming digests read a source in fixed chunks.
+//! A second read checks that the byte count matches the hashed read.
+//! Author: Alan Woodyard.
+
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::Path;
+
+/// Bytes pulled on each read while hashing.
+const HASH_READ_CHUNK: usize = 65536;
+
+/// Lowercase SHA-256 hex and the number of bytes that produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StreamDigest {
+    pub sha256_hex: String,
+    pub byte_count: u64,
+}
 
 /// Lowercase SHA-256 hex shared by the production desk.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
+}
+
+/// SHA-256 of every byte returned by the reader, counted while hashing.
+pub(crate) fn stream_sha256_digest<R: Read>(mut reader: R) -> std::io::Result<StreamDigest> {
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; HASH_READ_CHUNK];
+    let mut byte_count = 0u64;
+    loop {
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&chunk[..read]);
+        byte_count = add_byte_count(byte_count, read)?;
+    }
+    Ok(StreamDigest {
+        sha256_hex: format!("{:x}", hasher.finalize()),
+        byte_count,
+    })
+}
+
+/// Require the second read to return the same number of bytes as the hashed read.
+pub fn confirm_read_back_count(hashed_count: u64, read_back_count: u64) -> Result<(), String> {
+    if hashed_count == read_back_count {
+        Ok(())
+    } else {
+        Err(format!(
+            "Hashed byte count {hashed_count}. Read-back byte count {read_back_count}."
+        ))
+    }
+}
+
+/// Hash the first reader, then count bytes from the second reader.
+pub(crate) fn hash_reader_with_read_back<R, S>(
+    hashed_reader: R,
+    read_back_reader: S,
+) -> Result<StreamDigest, String>
+where
+    R: Read,
+    S: Read,
+{
+    let digest = stream_sha256_digest(hashed_reader).map_err(read_error)?;
+    let read_back_count = count_reader_bytes(read_back_reader).map_err(read_error)?;
+    confirm_read_back_count(digest.byte_count, read_back_count)?;
+    Ok(digest)
+}
+
+/// Hash a file in chunks, then read it again and require the same byte count.
+pub(crate) fn hash_file_sha256(path: &Path) -> Result<StreamDigest, String> {
+    let hashed = std::fs::File::open(path).map_err(read_error)?;
+    let read_back = std::fs::File::open(path).map_err(read_error)?;
+    hash_reader_with_read_back(hashed, read_back)
+}
+
+fn count_reader_bytes<R: Read>(mut reader: R) -> std::io::Result<u64> {
+    let mut chunk = [0u8; HASH_READ_CHUNK];
+    let mut byte_count = 0u64;
+    loop {
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        byte_count = add_byte_count(byte_count, read)?;
+    }
+    Ok(byte_count)
+}
+
+fn add_byte_count(total: u64, read: usize) -> std::io::Result<u64> {
+    total.checked_add(read as u64).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "File is too large to hash.",
+        )
+    })
+}
+
+fn read_error(err: std::io::Error) -> String {
+    format!("Could not read the file: {err}")
 }
 
 pub fn load_pdf_bytes(bytes: &[u8]) -> Result<Document, String> {
@@ -223,4 +318,148 @@ pub fn save_pdf_bytes(doc: &mut Document) -> Result<Vec<u8>, std::io::Error> {
     let mut bytes = Vec::new();
     doc.save_to(&mut bytes)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Cursor, Read};
+
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const LONG_SHA256: &str = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+
+    #[test]
+    fn stream_sha256_digest_matches_known_vectors() {
+        let empty = stream_sha256_digest(Cursor::new(b"")).unwrap();
+        assert_eq!(empty.byte_count, 0);
+        assert_eq!(empty.sha256_hex, EMPTY_SHA256);
+        assert_eq!(empty.sha256_hex, sha256_hex(b""));
+
+        let one_byte = stream_sha256_digest(ByteChunks {
+            data: b"abc",
+            offset: 0,
+            limit: 1,
+        })
+        .unwrap();
+        assert_eq!(one_byte.byte_count, 3);
+        assert_eq!(one_byte.sha256_hex, ABC_SHA256);
+        assert_eq!(one_byte.sha256_hex, sha256_hex(b"abc"));
+
+        let long = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let chunked = stream_sha256_digest(ByteChunks {
+            data: long,
+            offset: 0,
+            limit: 3,
+        })
+        .unwrap();
+        assert_eq!(chunked.byte_count, long.len() as u64);
+        assert_eq!(chunked.sha256_hex, LONG_SHA256);
+        assert_eq!(chunked.sha256_hex, sha256_hex(long));
+    }
+
+    #[test]
+    fn read_back_detects_a_short_second_read() {
+        let err =
+            hash_reader_with_read_back(Cursor::new(b"abcd"), Cursor::new(b"abc")).unwrap_err();
+        assert_eq!(err, "Hashed byte count 4. Read-back byte count 3.");
+        assert_eq!(
+            confirm_read_back_count(4, 3).unwrap_err(),
+            "Hashed byte count 4. Read-back byte count 3."
+        );
+
+        let digest = hash_reader_with_read_back(Cursor::new(b"abc"), Cursor::new(b"abc")).unwrap();
+        assert_eq!(digest.byte_count, 3);
+        assert_eq!(digest.sha256_hex, ABC_SHA256);
+
+        let path = std::env::temp_dir().join(format!(
+            "ap-stream-sha-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"abc").unwrap();
+        let file_digest = hash_file_sha256(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(file_digest.byte_count, 3);
+        assert_eq!(file_digest.sha256_hex, ABC_SHA256);
+    }
+
+    #[test]
+    fn read_back_byte_count_mismatch_is_deterministic() {
+        let sample = b"desk-read-back";
+        let short =
+            hash_reader_with_read_back(Cursor::new(&sample[..]), Cursor::new(&sample[..13]))
+                .unwrap_err();
+        assert_eq!(short, "Hashed byte count 14. Read-back byte count 13.");
+        assert_eq!(
+            confirm_read_back_count(14, 13).unwrap_err(),
+            "Hashed byte count 14. Read-back byte count 13."
+        );
+
+        let long =
+            hash_reader_with_read_back(Cursor::new(&sample[..]), Cursor::new(b"desk-read-back-x"))
+                .unwrap_err();
+        assert_eq!(long, "Hashed byte count 14. Read-back byte count 16.");
+
+        let empty_second =
+            hash_reader_with_read_back(Cursor::new(&sample[..]), Cursor::new(b"")).unwrap_err();
+        assert_eq!(
+            empty_second,
+            "Hashed byte count 14. Read-back byte count 0."
+        );
+
+        let empty_first =
+            hash_reader_with_read_back(Cursor::new(b""), Cursor::new(&sample[..1])).unwrap_err();
+        assert_eq!(empty_first, "Hashed byte count 0. Read-back byte count 1.");
+
+        let matched = hash_reader_with_read_back(
+            ByteChunks {
+                data: sample,
+                offset: 0,
+                limit: 2,
+            },
+            ByteChunks {
+                data: sample,
+                offset: 0,
+                limit: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(matched.byte_count, sample.len() as u64);
+        assert_eq!(matched.sha256_hex, sha256_hex(sample));
+        confirm_read_back_count(matched.byte_count, matched.byte_count).unwrap();
+
+        let failed = hash_reader_with_read_back(Cursor::new(sample), FailRead).unwrap_err();
+        assert_eq!(failed, "Could not read the file: short device");
+    }
+
+    struct FailRead;
+
+    impl Read for FailRead {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short device"))
+        }
+    }
+
+    struct ByteChunks<'a> {
+        data: &'a [u8],
+        offset: usize,
+        limit: usize,
+    }
+
+    impl Read for ByteChunks<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.offset >= self.data.len() {
+                return Ok(0);
+            }
+            let remaining = self.data.len() - self.offset;
+            let take = remaining.min(self.limit).min(buf.len());
+            buf[..take].copy_from_slice(&self.data[self.offset..self.offset + take]);
+            self.offset += take;
+            Ok(take)
+        }
+    }
 }

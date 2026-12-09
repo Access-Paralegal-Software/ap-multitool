@@ -3,7 +3,7 @@ name = "ap-desktop-slint"
 version = "1.0.1"
 edition = "2021"
 authors = ["Alan Woodyard"]
-description = "Access Paralegal desktop workstation. The Wave 1 production desk reads and writes local files for metadata scrubbing, Bates stamping, court preflight, local OCR text, and redaction certificates."
+description = "Access Paralegal desktop workstation. The Wave 1 production desk reads and writes local files for metadata scrubbing, Bates stamping, court preflight, local OCR text, and redaction certificates. Offline checks hash files with streaming SHA-256 and verify Ed25519 license payloads."
 
 [lib]
 name = "ap_desktop_slint"

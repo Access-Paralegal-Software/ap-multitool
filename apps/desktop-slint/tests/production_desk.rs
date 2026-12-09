@@ -5,6 +5,7 @@
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ap_desktop_slint::licensing::{self, LicenseManager};
 use ap_desktop_slint::pdf_engine;
 use ap_desktop_slint::production_desk::bates_stamp::{
     audit_for_stamp, authorize_bates, stamp_pdf_bytes, stamp_set, verify_manifest,
@@ -954,5 +955,174 @@ fn offline_preflight_and_redact_commands_write_local_files() {
     assert!(!contains_bytes(&stream_plain(&redacted), b"Hello"));
     let verified = verify_certificate_pdf(&certificate, &redacted).expect("cli verify");
     assert_eq!(verified.detail, "Signature matches.");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn tampered_eval_key() -> String {
+    let mut key = EVAL_KEY_UNEXPIRED.to_string();
+    key.replace_range(10..11, "A");
+    key
+}
+
+fn assert_absent(paths: &[std::path::PathBuf]) {
+    for path in paths {
+        assert!(!path.exists(), "{}", path.display());
+    }
+}
+
+#[test]
+fn read_back_mismatch_and_offline_ed25519_cover_desk_paths() {
+    let sample = b"desk-local-bytes";
+    assert_eq!(sample.len(), 16);
+    let short = pdf_engine::confirm_read_back_count(sample.len() as u64, 15).unwrap_err();
+    assert_eq!(short, "Hashed byte count 16. Read-back byte count 15.");
+    let long = pdf_engine::confirm_read_back_count(sample.len() as u64, 17).unwrap_err();
+    assert_eq!(long, "Hashed byte count 16. Read-back byte count 17.");
+    pdf_engine::confirm_read_back_count(sample.len() as u64, sample.len() as u64).unwrap();
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ap-desk-ed25519-{stamp}"));
+    fs::create_dir_all(&dir).unwrap();
+    let input_path = dir.join("motion.pdf");
+    let output_path = dir.join("out.pdf");
+    let report_path = dir.join("report.json");
+    let cert_path = dir.join("certificate.pdf");
+    let cache_path = dir.join("entitlement.json");
+    fs::write(&input_path, sample).unwrap();
+
+    let manager = LicenseManager::with_cache(cache_path.clone());
+    let badge = manager
+        .activate_offline_key(EVAL_KEY_UNEXPIRED)
+        .expect("local activation");
+    assert_eq!(badge, "Evaluation license active.");
+    let first_read = fs::read(&cache_path).unwrap();
+    let second_read = fs::read(&cache_path).unwrap();
+    assert_eq!(first_read, second_read);
+    pdf_engine::confirm_read_back_count(first_read.len() as u64, second_read.len() as u64).unwrap();
+    assert_eq!(pdf_engine::sha256_hex(&first_read).len(), 64);
+    let (active, text) = manager.verify_offline();
+    assert!(active);
+    assert_eq!(text, "Evaluation license active.");
+
+    let tampered = tampered_eval_key();
+    let keys = [
+        (tampered.as_str(), "License key is not valid."),
+        (EVAL_KEY_EXPIRED, "License key expired."),
+    ];
+    for (key, message) in keys {
+        for module_id in licensing::PRODUCTION_DESK_MODULE_IDS {
+            assert_eq!(
+                ap_desktop_slint::production_desk::require_module(key, module_id)
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+        }
+        assert_eq!(
+            scrub_pdf_bytes(sample, key).unwrap_err().to_string(),
+            message
+        );
+        assert_eq!(
+            authorize_bates(bates_config("ACME", 1, 4, ""), key)
+                .unwrap_err()
+                .to_string(),
+            message
+        );
+        assert_eq!(
+            inspect_pdf(sample, "motion.pdf", key)
+                .unwrap_err()
+                .to_string(),
+            message
+        );
+        assert_eq!(
+            apply_local_ocr(sample, key, &[]).unwrap_err().to_string(),
+            message
+        );
+        assert_eq!(
+            authorize_redaction(
+                RedactionSpec {
+                    boxes: vec![RedactionBox {
+                        page: 1,
+                        x: 1.0,
+                        y: 1.0,
+                        width: 2.0,
+                        height: 2.0,
+                    }],
+                    reason: "Account number".to_string(),
+                },
+                key,
+            )
+            .unwrap_err()
+            .to_string(),
+            message
+        );
+
+        let input = input_path.display().to_string();
+        let output = output_path.display().to_string();
+        let report = report_path.display().to_string();
+        let cert = cert_path.display().to_string();
+        let rejected = [
+            vec![
+                "scrub".to_string(),
+                "--key".to_string(),
+                key.to_string(),
+                "--input".to_string(),
+                input.clone(),
+                "--output".to_string(),
+                output.clone(),
+                "--report".to_string(),
+                report.clone(),
+            ],
+            vec![
+                "preflight".to_string(),
+                "--key".to_string(),
+                key.to_string(),
+                "--input".to_string(),
+                input.clone(),
+                "--report".to_string(),
+                report.clone(),
+            ],
+            vec![
+                "ocr".to_string(),
+                "--key".to_string(),
+                key.to_string(),
+                "--input".to_string(),
+                input.clone(),
+                "--output".to_string(),
+                output.clone(),
+                "--text".to_string(),
+                "1:ACCOUNT".to_string(),
+            ],
+            vec![
+                "redact".to_string(),
+                "--key".to_string(),
+                key.to_string(),
+                "--input".to_string(),
+                input.clone(),
+                "--output".to_string(),
+                output.clone(),
+                "--cert".to_string(),
+                cert.clone(),
+                "--reason".to_string(),
+                "Account number".to_string(),
+                "--box".to_string(),
+                "1,60,710,120,30".to_string(),
+            ],
+        ];
+        for args in rejected {
+            let err = run_offline(&args).unwrap_err();
+            assert_eq!(err.to_string(), message);
+        }
+        assert_absent(&[output_path.clone(), report_path.clone(), cert_path.clone()]);
+    }
+
+    let grant = licensing::authorize_production_desk(EVAL_KEY_UNEXPIRED).expect("grant");
+    assert_eq!(grant.claims.seat, "ALPHA-01");
+    for module_id in licensing::PRODUCTION_DESK_MODULE_IDS {
+        assert!(grant.allows(module_id));
+    }
     let _ = fs::remove_dir_all(&dir);
 }

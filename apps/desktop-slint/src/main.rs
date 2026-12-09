@@ -1,4 +1,10 @@
-﻿use slint::{ComponentHandle, ModelRc, VecModel};
+﻿//! Access Paralegal desktop window.
+//!
+//! Window callbacks load files, stamp Bates numbers, and activate a local license.
+//! The production-desk command calls the same local library.
+//! Author: Alan Woodyard.
+
+use slint::{ComponentHandle, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::Write;

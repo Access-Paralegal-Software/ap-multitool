@@ -903,4 +903,50 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn read_back_mismatch_and_ed25519_checks_stay_on_the_desk() {
+        use std::io::Cursor;
+
+        let sample = b"desk-local-bytes";
+        let mismatch = crate::pdf_engine::hash_reader_with_read_back(
+            Cursor::new(&sample[..]),
+            Cursor::new(&sample[..15]),
+        )
+        .unwrap_err();
+        assert_eq!(mismatch, "Hashed byte count 16. Read-back byte count 15.");
+        assert_eq!(
+            crate::pdf_engine::confirm_read_back_count(16, 15).unwrap_err(),
+            "Hashed byte count 16. Read-back byte count 15."
+        );
+        let matched = crate::pdf_engine::hash_reader_with_read_back(
+            Cursor::new(&sample[..]),
+            Cursor::new(&sample[..]),
+        )
+        .unwrap();
+        assert_eq!(matched.byte_count, 16);
+        assert_eq!(matched.sha256_hex, crate::pdf_engine::sha256_hex(sample));
+
+        let mut tampered = crate::licensing::EVAL_KEY_UNEXPIRED.to_string();
+        tampered.replace_range(10..11, "A");
+        for module_id in crate::licensing::PRODUCTION_DESK_MODULE_IDS {
+            assert_eq!(
+                require_module(&tampered, module_id)
+                    .unwrap_err()
+                    .to_string(),
+                "License key is not valid."
+            );
+            assert_eq!(
+                require_module(crate::licensing::EVAL_KEY_EXPIRED, module_id)
+                    .unwrap_err()
+                    .to_string(),
+                "License key expired."
+            );
+            let grant = require_module(crate::licensing::EVAL_KEY_UNEXPIRED, module_id)
+                .expect("offline grant");
+            assert_eq!(grant.claims.seat, "ALPHA-01");
+            assert_eq!(grant.claims.key_type, "trial");
+            assert!(grant.allows(module_id));
+        }
+    }
 }
