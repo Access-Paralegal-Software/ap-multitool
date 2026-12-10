@@ -21,8 +21,10 @@
 set -euo pipefail
 
 APP_VERSION="${1:-1.0.1}"
-# Keep an explicit empty channel. ${2:-default} would replace "" with -alpha1.
-RELEASE_CHANNEL="${2--alpha1}"
+# Empty channel yields dist/APMultitool_Setup_v1.0.1.dmg.
+# Pass a suffix such as -alpha1 as argument 2 when a channel build is required.
+# ${2-} keeps an explicit empty argument empty.
+RELEASE_CHANNEL="${2-}"
 SIGN_IDENTITY="${3:-}"        # "Developer ID Application: <Org> (<TeamID>)"
 TEAM_ID="${4:-}"              # 10-character Apple Team ID
 APPLE_ID="${5:-}"             # Apple Developer account email
@@ -234,6 +236,7 @@ fi
 
 # ── NOTARIZATION_HOOK_END ───────────────────────────────────────────────────
 
+# Line format: lowercase sha256, two spaces, basename, one LF, UTF-8, no BOM.
 echo "Writing SHA-256 sidecar for $DMG_FILE"
 PY="python3"
 if [ -x ".venv/bin/python" ]; then

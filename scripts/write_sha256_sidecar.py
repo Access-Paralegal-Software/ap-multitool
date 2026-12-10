@@ -32,20 +32,29 @@ def checksum_line(path: Path) -> str:
     return f"{sha256_file(path)}  {path.name}\n"
 
 
+def require_on_disk(path: Path, raw: bytes) -> None:
+    written = path.read_bytes()
+    if written != raw or written.startswith(b"\xef\xbb\xbf") or b"\r" in written or not written.endswith(b"\n"):
+        raise ValueError(f"{path.name} on disk is not the LF UTF-8 checksum line")
+
+
 def write_sidecars(paths: list[Path], sums_path: Path | None = None) -> list[Path]:
     sidecars: list[Path] = []
     lines: list[str] = []
     for path in paths:
         line = checksum_line(path)
         raw = line.encode("utf-8")
-        if raw.startswith(b"\xef\xbb\xbf") or b"\r" in raw or not raw.endswith(b"\n"):
-            raise ValueError(f"Checksum line for {path.name} is not LF UTF-8 without a BOM")
+        if raw.startswith(b"\xef\xbb\xbf") or b"\r" in raw or not raw.endswith(b"\n") or raw.count(b"\n") != 1:
+            raise ValueError(f"Checksum line for {path.name} is not a single LF line of UTF-8 without a BOM")
         sidecar = path.parent / f"{path.name}.sha256"
         sidecar.write_bytes(raw)
+        require_on_disk(sidecar, raw)
         sidecars.append(sidecar)
         lines.append(line)
     if sums_path is not None:
-        sums_path.write_bytes("".join(lines).encode("utf-8"))
+        blob = "".join(lines).encode("utf-8")
+        sums_path.write_bytes(blob)
+        require_on_disk(sums_path, blob)
     return sidecars
 
 

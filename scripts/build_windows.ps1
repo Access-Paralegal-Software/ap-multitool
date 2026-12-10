@@ -5,6 +5,36 @@ param(
     [string]$Version = "1.0.1"
 )
 
+function Test-Sha256SidecarBytes {
+    param(
+        [byte[]]$Bytes,
+        [string]$Basename
+    )
+    if ($null -eq $Bytes -or [string]::IsNullOrEmpty($Basename) -or $Bytes.Length -lt 67) {
+        return $false
+    }
+    $hasBom = ($Bytes.Length -ge 3 -and $Bytes[0] -eq 239 -and $Bytes[1] -eq 187 -and $Bytes[2] -eq 191)
+    $hasCr = $false
+    $lfCount = 0
+    foreach ($b in $Bytes) {
+        if ($b -eq 13) { $hasCr = $true }
+        if ($b -eq 10) { $lfCount++ }
+    }
+    $endsWithLf = ($Bytes[$Bytes.Length - 1] -eq 10)
+    if ($hasBom -or $hasCr -or -not $endsWithLf -or ($lfCount -ne 1)) {
+        return $false
+    }
+    $text = [System.Text.Encoding]::UTF8.GetString($Bytes)
+    if ($text.Length -lt 67) {
+        return $false
+    }
+    $digest = $text.Substring(0, 64)
+    if ($digest -cnotmatch '^[0-9a-f]{64}$') {
+        return $false
+    }
+    return ($text.Substring(64) -eq "  $Basename`n")
+}
+
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host "  APMultitool Windows Build Automation Pipeline" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -98,7 +128,17 @@ if (Test-Path -LiteralPath $releaseExe) {
             Write-Host "SHA-256 sidecar writer failed." -ForegroundColor Red
             $allPassed = $false
         } else {
-            Write-Host "Wrote dist\$releaseFileName.sha256 and dist\SHA256SUMS.txt" -ForegroundColor Green
+            $sidecarPath = Join-Path -Path "dist" -ChildPath ($releaseFileName + ".sha256")
+            $sidecarBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $sidecarPath).Path)
+            $sumsBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $sumsFile).Path)
+            $sidecarOk = (Test-Sha256SidecarBytes -Bytes $sidecarBytes -Basename $releaseFileName)
+            $sumsOk = (Test-Sha256SidecarBytes -Bytes $sumsBytes -Basename $releaseFileName)
+            if ($sidecarOk -and $sumsOk) {
+                Write-Host "Wrote dist\${releaseFileName}.sha256 and dist\SHA256SUMS.txt" -ForegroundColor Green
+            } else {
+                Write-Host "SHA-256 sidecar is not UTF-8 LF without a BOM." -ForegroundColor Red
+                $allPassed = $false
+            }
         }
     }
 } else {
@@ -113,3 +153,6 @@ if ($allPassed) {
     Write-Host "  Build completed with missing outputs. Please check errors." -ForegroundColor Red
 }
 Write-Host "==========================================================" -ForegroundColor Cyan
+if (-not $allPassed) {
+    Exit 1
+}

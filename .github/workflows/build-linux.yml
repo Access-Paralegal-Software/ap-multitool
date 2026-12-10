@@ -103,11 +103,7 @@ jobs:
           cp -r "dist/Access_Paralegal_Multitool" "$STAGE/"
           tar -czf "dist/$TARBALL" -C "$STAGE" .
           echo "tarball_path=dist/$TARBALL" >> "$GITHUB_ENV"
-          (
-            cd dist
-            # lowercase digest, two spaces, basename only, LF, no BOM
-            sha256sum "$TARBALL" | awk '{printf "%s  %s\n", tolower($1), $2}' > "$TARBALL.sha256"
-          )
+          python3 scripts/write_sha256_sidecar.py "dist/$TARBALL"
           echo "SHA-256: $(cat "dist/$TARBALL.sha256")"
 
       - name: Upload tarball artifact
@@ -147,15 +143,26 @@ jobs:
           )
           print(f"✅ Uploaded {tarball} → {tarball_key}")
           sha_path = f"{tarball}.sha256"
-          if os.path.isfile(sha_path):
-              sha_key = f"ap-multitool/linux/{tarball_basename}.sha256"
-              s3.upload_file(
-                  sha_path,
-                  "aps-downloads",
-                  sha_key,
-                  ExtraArgs={"ContentType": "text/plain; charset=utf-8"},
+          if not os.path.isfile(sha_path):
+              raise SystemExit(f"Missing SHA-256 sidecar: {sha_path}")
+          sha_bytes = open(sha_path, "rb").read()
+          if (
+              sha_bytes.startswith(b"\xef\xbb\xbf")
+              or b"\r" in sha_bytes
+              or not sha_bytes.endswith(b"\n")
+              or sha_bytes.count(b"\n") != 1
+          ):
+              raise SystemExit(
+                  f"SHA-256 sidecar is not a single LF line of UTF-8 without a BOM: {sha_path}"
               )
-              print(f"✅ Uploaded {sha_path} → {sha_key}")
+          sha_key = f"ap-multitool/linux/{tarball_basename}.sha256"
+          s3.upload_file(
+              sha_path,
+              "aps-downloads",
+              sha_key,
+              ExtraArgs={"ContentType": "text/plain; charset=utf-8"},
+          )
+          print(f"✅ Uploaded {sha_path} → {sha_key}")
           PYEOF
 
       - name: Attach tarball to GitHub Release

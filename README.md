@@ -117,6 +117,8 @@ macOS (`.github/workflows/build-macos.yml` and `packaging/macos/build_app.sh`, n
 
 R2 upload runs only when `R2_ACCESS_KEY_ID` is present in CI. Access keys, secret keys, and the endpoint stay in GitHub Actions secrets. Do not write them into the tree.
 
+On a version tag, `.github/workflows/build-macos.yml` attaches `dist/APMultitool_Setup_v1.0.1.dmg` and `dist/APMultitool_Setup_v1.0.1.dmg.sha256` to the GitHub Release. `.github/workflows/build-linux.yml` attaches `dist/APMultitool-linux-x64-v1.0.1.tar.gz` and `dist/APMultitool-linux-x64-v1.0.1.tar.gz.sha256` the same way. `scripts/build_windows.ps1` writes `dist\ap-multitool-v1.0.1-windows-x64.exe` and `dist\ap-multitool-v1.0.1-windows-x64.exe.sha256` on a Windows machine. Those two workflows do not upload the Windows exe.
+
 ### Staged Windows x64 workstation
 
 Local release build staged in gitignored `dist\`:
@@ -155,5 +157,5 @@ shasum -a 256 -c APMultitool_Setup_v1.0.1.dmg.sha256
 
 Author: [Alan Woodyard](https://alanwoodyard.com). Copyright 2026 Alan Woodyard / Access Paralegal Software.
 
-The public list on https://software.accessparalegalservices.com is the v1.0.1 price list. A seat is $199 per seat per year. The prior listed seat price was $149 per seat per year. A Firm Pack is $1,199. The prior listed Firm Pack price was $499.
+The public list on https://software.accessparalegalservices.com is the v1.0.1 price list. A seat is $199 per seat per year. The prior listed seat price was $149 per seat per year. A Firm Pack is $1,199. The prior listed Firm Pack price was $499. The listed range is $149 to $199 per seat per year and $499 to $1,199 for a Firm Pack.
 

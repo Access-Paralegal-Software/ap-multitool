@@ -65,6 +65,8 @@ else
 fi
 
 echo "[5/5] Writing SHA-256 sidecars..."
+# Line format: lowercase sha256, two spaces, basename, one LF, UTF-8, no BOM.
+# dist/APMultitool_Setup_v1.0.1.dmg comes from packaging/macos/build_app.sh.
 PY="python3"
 if [ -x ".venv/bin/python" ]; then
     PY=".venv/bin/python"
@@ -72,17 +74,30 @@ elif [ -x ".venv/Scripts/python.exe" ]; then
     PY=".venv/Scripts/python.exe"
 fi
 SIDECAR_TARGETS=()
-if [ -f "dist/apmultitool" ]; then
-    SIDECAR_TARGETS+=("dist/apmultitool")
-fi
+append_sidecar_target() {
+    local path="$1"
+    local existing
+    [ -f "$path" ] || return 0
+    if [ "${#SIDECAR_TARGETS[@]}" -gt 0 ]; then
+        for existing in "${SIDECAR_TARGETS[@]}"; do
+            [ "$existing" = "$path" ] && return 0
+        done
+    fi
+    SIDECAR_TARGETS+=("$path")
+}
+append_sidecar_target "dist/apmultitool"
+append_sidecar_target "dist/APMultitool_Setup_v1.0.1.dmg"
 shopt -s nullglob
 for dmg in dist/APMultitool_Setup_*.dmg; do
-    SIDECAR_TARGETS+=("$dmg")
+    append_sidecar_target "$dmg"
 done
 shopt -u nullglob
 if [ ${#SIDECAR_TARGETS[@]} -eq 0 ]; then
     echo "No macOS release file found for a .sha256 sidecar."
 else
-    "$PY" scripts/write_sha256_sidecar.py "${SIDECAR_TARGETS[@]}"
+    if ! "$PY" scripts/write_sha256_sidecar.py "${SIDECAR_TARGETS[@]}"; then
+        echo "SHA-256 sidecar writer failed."
+        exit 1
+    fi
 fi
 echo "=========================================================="
