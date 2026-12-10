@@ -10,12 +10,12 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
 
-/// Bytes pulled on each read while hashing.
+/// Bytes pulled on each read while hashing. The chunk is 64 KiB.
 const HASH_READ_CHUNK: usize = 65536;
 
 /// Lowercase SHA-256 hex and the number of bytes that produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StreamDigest {
+pub struct StreamDigest {
     pub sha256_hex: String,
     pub byte_count: u64,
 }
@@ -28,7 +28,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// SHA-256 of every byte returned by the reader, counted while hashing.
-pub(crate) fn stream_sha256_digest<R: Read>(mut reader: R) -> std::io::Result<StreamDigest> {
+///
+/// Each read asks for 64 KiB.
+pub fn stream_sha256_digest<R: Read>(mut reader: R) -> std::io::Result<StreamDigest> {
     let mut hasher = Sha256::new();
     let mut chunk = [0u8; HASH_READ_CHUNK];
     let mut byte_count = 0u64;
@@ -58,7 +60,9 @@ pub fn confirm_read_back_count(hashed_count: u64, read_back_count: u64) -> Resul
 }
 
 /// Hash the first reader, then count bytes from the second reader.
-pub(crate) fn hash_reader_with_read_back<R, S>(
+///
+/// A different count is rejected before the digest is returned.
+pub fn hash_reader_with_read_back<R, S>(
     hashed_reader: R,
     read_back_reader: S,
 ) -> Result<StreamDigest, String>

@@ -267,11 +267,9 @@ pub(crate) fn verify_entitlement_payload_with_key(
 }
 
 /// Offline Ed25519 verify. A signature of any length other than 64 bytes fails.
-pub(crate) fn verify_ed25519_with_key(
-    message: &[u8],
-    signature: &[u8],
-    public_key: &[u8; 32],
-) -> bool {
+///
+/// Callers pass the message, the signature, and the public key.
+pub fn verify_ed25519_with_key(message: &[u8], signature: &[u8], public_key: &[u8; 32]) -> bool {
     let Ok(signature) = Signature::from_slice(signature) else {
         return false;
     };
