@@ -1,6 +1,7 @@
 //! Metadata scrubber.
 //!
-//! Removes document-info keys and XMP metadata streams, then writes cleared dates.
+//! Removes document-info keys, XMP metadata, piece info, and page modification dates.
+//! An existing file identifier is replaced with a fixed cleared value.
 //! The work stays in memory and in the caller-supplied output. No socket is opened.
 //! The audit helper copies the scrub digests into a local record.
 //! Input and output digests use a second byte count before the report is returned.
@@ -8,13 +9,14 @@
 
 use crate::licensing;
 use crate::pdf_engine;
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat};
 use serde::{Deserialize, Serialize};
 
 use super::{ActorRole, AuditEntry, DeskError, ProcessingMode};
 
 const CLEARED_DATE: &[u8] = b"D:19700101000000Z";
 const CLEARED_DATE_TEXT: &str = "D:19700101000000Z";
+const CLEARED_ID_BYTES: [u8; 16] = [0u8; 16];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScrubReport {
@@ -65,12 +67,19 @@ fn scrub_document(document: &mut Document) -> Result<Vec<String>, DeskError> {
         stripped.push("XMP".to_string());
     }
     for id in xmp_ids {
-        document.delete_object(id);
+        delete_exclusive_tree(document, id)?;
     }
     recompute_max_id(document);
     stripped.extend(install_clean_info(document, previous_info));
     if strip_metadata_keys(document) && !stripped.iter().any(|field| field == "XMP") {
         stripped.push("XMP".to_string());
+    }
+    stripped.extend(strip_piece_info(document)?);
+    if strip_last_modified(document) {
+        stripped.push("LastModified".to_string());
+    }
+    if clear_file_id(document) {
+        stripped.push("ID".to_string());
     }
     recompute_max_id(document);
     canonicalize_trailer(document)?;
@@ -143,8 +152,8 @@ fn xmp_stream_ids(document: &Document) -> Vec<ObjectId> {
 
     let mut ids = Vec::new();
     for (id, object) in &document.objects {
-        let referenced_stream = referenced.contains(id) && matches!(object, Object::Stream(_));
-        if is_xmp_stream(object) || referenced_stream {
+        let referenced_target = referenced.contains(id);
+        if is_xmp_stream(object) || referenced_target {
             ids.push(*id);
         }
     }
@@ -235,6 +244,218 @@ fn strip_value_metadata(object: &mut Object) -> bool {
             removed
         }
         Object::Stream(stream) => strip_dict_metadata(&mut stream.dict),
+        _ => false,
+    }
+}
+
+fn strip_piece_info(document: &mut Document) -> Result<Vec<String>, DeskError> {
+    let ids = piece_info_ids(document);
+    if ids.is_empty() && !piece_info_inline(document) {
+        return Ok(Vec::new());
+    }
+    for id in ids {
+        delete_exclusive_tree(document, id)?;
+    }
+    remove_piece_keys(document);
+    Ok(vec!["PieceInfo".to_string()])
+}
+
+fn piece_info_ids(document: &Document) -> Vec<ObjectId> {
+    let mut ids = Vec::new();
+    collect_key_refs(&Object::Dictionary(document.trailer.clone()), b"PieceInfo", &mut ids);
+    for object in document.objects.values() {
+        collect_key_refs(object, b"PieceInfo", &mut ids);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn piece_info_inline(document: &Document) -> bool {
+    dict_has_inline_key(&document.trailer, b"PieceInfo")
+        || document.objects.values().any(|object| object_has_inline_key(object, b"PieceInfo"))
+}
+
+fn collect_key_refs(object: &Object, key: &[u8], ids: &mut Vec<ObjectId>) {
+    match object {
+        Object::Dictionary(dict) => collect_key_refs_dict(dict, key, ids),
+        Object::Stream(stream) => collect_key_refs_dict(&stream.dict, key, ids),
+        Object::Array(items) => {
+            for item in items {
+                collect_key_refs(item, key, ids);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_key_refs_dict(dict: &Dictionary, key: &[u8], ids: &mut Vec<ObjectId>) {
+    if let Ok(value) = dict.get(key) {
+        push_ref_ids(value, ids);
+    }
+    for (child_key, value) in dict.iter() {
+        if child_key == key {
+            continue;
+        }
+        collect_key_refs(value, key, ids);
+    }
+}
+
+fn object_has_inline_key(object: &Object, key: &[u8]) -> bool {
+    match object {
+        Object::Dictionary(dict) => dict_has_inline_key(dict, key),
+        Object::Stream(stream) => dict_has_inline_key(&stream.dict, key),
+        Object::Array(items) => items.iter().any(|item| object_has_inline_key(item, key)),
+        _ => false,
+    }
+}
+
+fn dict_has_inline_key(dict: &Dictionary, key: &[u8]) -> bool {
+    let here = match dict.get(key) {
+        Ok(Object::Reference(_)) => false,
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    here || dict.iter().any(|(child_key, value)| {
+        child_key != key && object_has_inline_key(value, key)
+    })
+}
+
+fn remove_piece_keys(document: &mut Document) {
+    remove_key_everywhere(&mut document.trailer, b"PieceInfo");
+    for object in document.objects.values_mut() {
+        remove_key_in_value(object, b"PieceInfo");
+    }
+}
+
+fn strip_last_modified(document: &mut Document) -> bool {
+    let mut removed = remove_key_everywhere(&mut document.trailer, b"LastModified");
+    for object in document.objects.values_mut() {
+        removed |= remove_key_in_value(object, b"LastModified");
+    }
+    removed
+}
+
+fn remove_key_everywhere(dict: &mut Dictionary, key: &[u8]) -> bool {
+    let removed_here = dict.remove(key).is_some();
+    let keys: Vec<Vec<u8>> = dict.iter().map(|(child, _)| child.clone()).collect();
+    let mut removed_child = false;
+    for child in keys {
+        if let Ok(value) = dict.get_mut(&child) {
+            removed_child |= remove_key_in_value(value, key);
+        }
+    }
+    removed_here || removed_child
+}
+
+fn remove_key_in_value(object: &mut Object, key: &[u8]) -> bool {
+    match object {
+        Object::Dictionary(dict) => remove_key_everywhere(dict, key),
+        Object::Array(items) => {
+            let mut removed = false;
+            for item in items {
+                removed |= remove_key_in_value(item, key);
+            }
+            removed
+        }
+        Object::Stream(stream) => remove_key_everywhere(&mut stream.dict, key),
+        _ => false,
+    }
+}
+
+fn delete_exclusive_tree(document: &mut Document, id: ObjectId) -> Result<(), DeskError> {
+    let mut pending = Vec::new();
+    let mut seen = Vec::new();
+    collect_exclusive(document, id, &mut pending, &mut seen)?;
+    for id in pending.into_iter().rev() {
+        document.delete_object(id);
+    }
+    Ok(())
+}
+
+fn collect_exclusive(
+    document: &Document,
+    id: ObjectId,
+    pending: &mut Vec<ObjectId>,
+    seen: &mut Vec<ObjectId>,
+) -> Result<(), DeskError> {
+    if seen.contains(&id) {
+        return Ok(());
+    }
+    seen.push(id);
+    if pdf_engine::reference_count(document, id) > 1 {
+        return Err(DeskError::Pdf(
+            "Shared metadata objects are not scrubbed.".to_string(),
+        ));
+    }
+    let children = object_child_refs(document, id);
+    for child in children {
+        collect_exclusive(document, child, pending, seen)?;
+    }
+    pending.push(id);
+    Ok(())
+}
+
+fn object_child_refs(document: &Document, id: ObjectId) -> Vec<ObjectId> {
+    let mut refs = Vec::new();
+    if let Ok(object) = document.get_object(id) {
+        collect_direct_refs(object, &mut refs);
+    }
+    refs.sort_unstable();
+    refs.dedup();
+    refs
+}
+
+fn collect_direct_refs(object: &Object, refs: &mut Vec<ObjectId>) {
+    match object {
+        Object::Reference(id) => refs.push(*id),
+        Object::Array(items) => {
+            for item in items {
+                collect_direct_refs(item, refs);
+            }
+        }
+        Object::Dictionary(dict) => {
+            for (_, value) in dict.iter() {
+                collect_direct_refs(value, refs);
+            }
+        }
+        Object::Stream(stream) => {
+            for (_, value) in stream.dict.iter() {
+                collect_direct_refs(value, refs);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn clear_file_id(document: &mut Document) -> bool {
+    let Some(file_id) = document.trailer.get(b"ID").ok().cloned() else {
+        return false;
+    };
+    if id_is_cleared(&file_id) {
+        return false;
+    }
+    document.trailer.set("ID", cleared_file_id());
+    true
+}
+
+fn cleared_file_id() -> Object {
+    Object::Array(vec![
+        Object::String(CLEARED_ID_BYTES.to_vec(), StringFormat::Hexadecimal),
+        Object::String(CLEARED_ID_BYTES.to_vec(), StringFormat::Hexadecimal),
+    ])
+}
+
+fn id_is_cleared(object: &Object) -> bool {
+    let Object::Array(items) = object else {
+        return false;
+    };
+    items.len() == 2 && items.iter().all(id_string_is_cleared)
+}
+
+fn id_string_is_cleared(object: &Object) -> bool {
+    match object {
+        Object::String(bytes, _) => bytes.as_slice() == CLEARED_ID_BYTES,
         _ => false,
     }
 }
@@ -489,6 +710,51 @@ mod tests {
         let third = scrub_pdf_bytes(&second.bytes, EVAL_KEY_UNEXPIRED).expect("third");
         assert_eq!(third.report.stripped_fields, second.report.stripped_fields);
         assert_same_bytes(&third.bytes, &second.bytes);
+    }
+
+    #[test]
+    fn scrub_removes_piece_info_dates_and_file_id() {
+        let mut input = sample_pdf(true);
+        let mut document = Document::load_mem(&input).unwrap();
+        let mut piece = Dictionary::new();
+        piece.set("Private", Object::string_literal("PIECE-SECRET-MARKER"));
+        let piece_id = document.add_object(piece);
+        let root_id = document.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        document
+            .get_object_mut(root_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("PieceInfo", Object::Reference(piece_id));
+        let page_id = *document.get_pages().get(&1).unwrap();
+        document
+            .get_object_mut(page_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("LastModified", Object::string_literal("D:19991231235959Z"));
+        document.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal("ORIGINAL-FILE-ID!!"),
+                Object::string_literal("ORIGINAL-FILE-ID!!"),
+            ]),
+        );
+        input.clear();
+        document.save_to(&mut input).unwrap();
+
+        let once = scrub_pdf_bytes(&input, EVAL_KEY_UNEXPIRED).expect("scrub");
+        assert!(once.report.stripped_fields.iter().any(|field| field == "PieceInfo"));
+        assert!(once.report.stripped_fields.iter().any(|field| field == "LastModified"));
+        assert!(once.report.stripped_fields.iter().any(|field| field == "ID"));
+        assert!(!once.bytes.windows(19).any(|window| window == b"PIECE-SECRET-MARKER"));
+        assert!(!once.bytes.windows(18).any(|window| window == b"ORIGINAL-FILE-ID!!"));
+        assert!(!once.bytes.windows(16).any(|window| window == b"D:19991231235959Z"));
+        assert!(once.bytes.windows(32).any(|window| window == b"00000000000000000000000000000000"));
+
+        let second = scrub_pdf_bytes(&once.bytes, EVAL_KEY_UNEXPIRED).expect("second");
+        assert!(second.report.stripped_fields.is_empty());
+        assert_same_bytes(&second.bytes, &once.bytes);
     }
 
     #[test]

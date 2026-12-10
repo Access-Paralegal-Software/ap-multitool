@@ -5,6 +5,7 @@
 //! Rows are ordered by source name, output path, Bates start, and input SHA-256.
 //! Digests are checked with a second byte count before a row is kept.
 //! Stamping checks the Ed25519 production desk key before it reads the PDF.
+//! A page that inherits resources keeps those resources when the Bates font is added.
 //! Author: Alan Woodyard.
 
 use crate::licensing;
@@ -506,18 +507,30 @@ fn ensure_font(
             }
         }
         ResourcePlace::Missing => {
-            let page = document
-                .get_object_mut(page_id)
-                .map_err(|_| DeskError::Pdf("Page object is missing.".to_string()))?;
-            let dict = page
-                .as_dict_mut()
-                .map_err(|_| DeskError::Pdf("Page object is not a dictionary.".to_string()))?;
-            let mut fonts = Dictionary::new();
-            fonts.set("APBates", Object::Reference(font_id));
-            let mut resources = Dictionary::new();
-            resources.set("Font", Object::Dictionary(fonts));
-            dict.set("Resources", Object::Dictionary(resources));
-            None
+            if let Some(mut resources) = inherited_resources(document, page_id) {
+                let font_dict_id = note_font_target(&mut resources, font_id)?;
+                let page = document
+                    .get_object_mut(page_id)
+                    .map_err(|_| DeskError::Pdf("Page object is missing.".to_string()))?;
+                let dict = page
+                    .as_dict_mut()
+                    .map_err(|_| DeskError::Pdf("Page object is not a dictionary.".to_string()))?;
+                dict.set("Resources", Object::Dictionary(resources));
+                font_dict_id
+            } else {
+                let page = document
+                    .get_object_mut(page_id)
+                    .map_err(|_| DeskError::Pdf("Page object is missing.".to_string()))?;
+                let dict = page
+                    .as_dict_mut()
+                    .map_err(|_| DeskError::Pdf("Page object is not a dictionary.".to_string()))?;
+                let mut fonts = Dictionary::new();
+                fonts.set("APBates", Object::Reference(font_id));
+                let mut resources = Dictionary::new();
+                resources.set("Font", Object::Dictionary(fonts));
+                dict.set("Resources", Object::Dictionary(resources));
+                None
+            }
         }
     };
 
@@ -559,6 +572,14 @@ fn note_font_target(
             "Font resource is not a dictionary.".to_string(),
         )),
     }
+}
+
+fn inherited_resources(document: &Document, page_id: ObjectId) -> Option<Dictionary> {
+    let page = document.get_object(page_id).ok()?.as_dict().ok()?;
+    if page.get(b"Resources").is_ok() {
+        return None;
+    }
+    pdf_engine::page_resource_dict(document, page_id)
 }
 
 fn append_stamp_stream(
@@ -883,6 +904,14 @@ mod tests {
             digest_mismatch.to_string(),
             "Production index digest does not match the files."
         );
+        let mut same_length = full.bytes.clone();
+        same_length[0] ^= 0x01;
+        let read_back = confirm_index_digests(&full.row, &input, &input, &full.bytes, &same_length)
+            .unwrap_err();
+        assert_eq!(
+            read_back.to_string(),
+            "Read-back bytes do not match the hashed bytes."
+        );
 
         let second_page = stamp_pdf_bytes(
             &input,
@@ -983,6 +1012,67 @@ mod tests {
         assert_eq!(repeated.manifest, set.manifest);
         assert_eq!(repeated.files[0].bytes, set.files[0].bytes);
         assert_eq!(repeated.files[1].bytes, set.files[1].bytes);
+    }
+
+    #[test]
+    fn stamp_keeps_inherited_page_resources() {
+        let mut document = Document::with_version("1.4");
+        let pages_id = document.new_object_id();
+        let page_id = document.new_object_id();
+        let font_id = document.add_object(lopdf::dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica"
+        });
+        let content_id = document.add_object(lopdf::Stream::new(
+            lopdf::dictionary!(),
+            b"BT /F1 12 Tf 72 720 Td (Hello) Tj ET".to_vec(),
+        ));
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        let mut page = Dictionary::new();
+        page.set("Type", "Page");
+        page.set("Parent", Object::Reference(pages_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![0.into(), 0.into(), 612.into(), 792.into()]),
+        );
+        page.set("Contents", Object::Reference(content_id));
+        document.set_object(page_id, page);
+        let mut pages = Dictionary::new();
+        pages.set("Type", "Pages");
+        pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        pages.set("Count", 1);
+        pages.set("Resources", Object::Dictionary(resources));
+        document.set_object(pages_id, pages);
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", "Catalog");
+        catalog.set("Pages", Object::Reference(pages_id));
+        let catalog_id = document.add_object(catalog);
+        document.trailer.set("Root", Object::Reference(catalog_id));
+        let mut input = Vec::new();
+        document.save_to(&mut input).expect("inherited pdf");
+
+        let stamped = stamp_pdf_bytes(
+            &input,
+            EVAL_KEY_UNEXPIRED,
+            bates_config("EX", 1, 4, ""),
+            "motion.pdf",
+            "out/motion.pdf",
+            None,
+        )
+        .expect("stamp");
+        assert!(contains_bytes(&stamped.bytes, b"Hello"));
+        assert!(contains_bytes(&stamped.bytes, b"EX0001"));
+        let loaded = Document::load_mem(&stamped.bytes).expect("reload");
+        let stamped_page = *loaded.get_pages().get(&1).unwrap();
+        let page = loaded.get_object(stamped_page).unwrap().as_dict().unwrap();
+        let resources = page.get(b"Resources").unwrap().as_dict().unwrap();
+        let fonts = resources.get(b"Font").unwrap().as_dict().unwrap();
+        assert!(fonts.get(b"F1").is_ok());
+        assert!(fonts.get(b"APBates").is_ok());
     }
 
     fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {

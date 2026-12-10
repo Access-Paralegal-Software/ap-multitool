@@ -72,11 +72,24 @@ where
     Ok(digest)
 }
 
-/// Hash an in-memory buffer and require a second buffer of the same length.
+/// Hash an in-memory buffer and require the second buffer to be the same bytes.
+///
+/// A different length reports the two counts. Equal length with different bytes is rejected
+/// before the digest is returned.
 pub(crate) fn hash_bytes_with_read_back(
     bytes: &[u8],
     read_back: &[u8],
 ) -> Result<StreamDigest, String> {
+    if bytes.len() != read_back.len() {
+        return Err(format!(
+            "Hashed byte count {}. Read-back byte count {}.",
+            bytes.len(),
+            read_back.len()
+        ));
+    }
+    if bytes != read_back {
+        return Err("Read-back bytes do not match the hashed bytes.".to_string());
+    }
     hash_reader_with_read_back(std::io::Cursor::new(bytes), std::io::Cursor::new(read_back))
 }
 
@@ -115,6 +128,46 @@ fn read_error(err: std::io::Error) -> String {
 
 pub fn load_pdf_bytes(bytes: &[u8]) -> Result<Document, String> {
     Document::load_mem(bytes).map_err(|err| format!("Could not read the PDF: {err}"))
+}
+
+/// Decode a PDF text string. A UTF-16 byte order mark selects that encoding.
+///
+/// Other bytes are kept as a lossy byte string. Callers that measure glyph width still use
+/// the original bytes.
+pub fn decode_pdf_text(bytes: &[u8]) -> String {
+    if let Some(text) = decode_utf16(bytes) {
+        return text;
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn decode_utf16(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let units = if bytes[0] == 0xfe && bytes[1] == 0xff {
+        utf16_units(bytes, true)
+    } else if bytes[0] == 0xff && bytes[1] == 0xfe {
+        utf16_units(bytes, false)
+    } else {
+        return None;
+    };
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn utf16_units(bytes: &[u8], big_endian: bool) -> Vec<u16> {
+    let mut units = Vec::new();
+    let mut index = 2;
+    while index + 1 < bytes.len() {
+        let pair = if big_endian {
+            u16::from_be_bytes([bytes[index], bytes[index + 1]])
+        } else {
+            u16::from_le_bytes([bytes[index], bytes[index + 1]])
+        };
+        units.push(pair);
+        index += 2;
+    }
+    units
 }
 
 /// Plain content of one page. Streams are joined in order with a newline between them.
@@ -207,6 +260,42 @@ pub fn recompute_max_id(document: &mut Document) {
         .map(|(id, _generation)| *id)
         .max()
         .unwrap_or(0);
+}
+
+/// Count indirect references to one object in the trailer and the body.
+pub fn reference_count(document: &Document, id: ObjectId) -> usize {
+    let mut count = 0usize;
+    count_refs(
+        &Object::Dictionary(document.trailer.clone()),
+        id,
+        &mut count,
+    );
+    for object in document.objects.values() {
+        count_refs(object, id, &mut count);
+    }
+    count
+}
+
+fn count_refs(object: &Object, id: ObjectId, count: &mut usize) {
+    match object {
+        Object::Reference(found) if *found == id => *count += 1,
+        Object::Array(items) => {
+            for item in items {
+                count_refs(item, id, count);
+            }
+        }
+        Object::Dictionary(dict) => {
+            for (_, value) in dict.iter() {
+                count_refs(value, id, count);
+            }
+        }
+        Object::Stream(stream) => {
+            for (_, value) in stream.dict.iter() {
+                count_refs(value, id, count);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn get_page_count(path: &Path) -> Result<usize, lopdf::Error> {
@@ -432,6 +521,12 @@ mod tests {
         let slice_match = hash_bytes_with_read_back(sample, sample).unwrap();
         assert_eq!(slice_match.byte_count, sample.len() as u64);
         assert_eq!(slice_match.sha256_hex, sha256_hex(sample));
+        let mut same_length = *sample;
+        same_length[0] = b'x';
+        assert_eq!(
+            hash_bytes_with_read_back(sample, &same_length).unwrap_err(),
+            "Read-back bytes do not match the hashed bytes."
+        );
 
         let matched = hash_reader_with_read_back(
             ByteChunks {

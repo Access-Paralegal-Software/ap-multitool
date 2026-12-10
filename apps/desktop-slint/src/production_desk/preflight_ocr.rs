@@ -7,6 +7,8 @@
 //! The result names the local offline engine and a network call count of zero.
 //! The text must already be on this machine. This module does not contact a recognition service.
 //! Form XObjects are not expanded.
+//! A page that inherits resources keeps those resources when the OCR font is added.
+//! UTF-16 text strings are decoded before they are counted.
 //! Author: Alan Woodyard.
 
 use std::collections::BTreeMap;
@@ -1113,7 +1115,7 @@ fn append_shown_text(operation: &Operation, text: &mut String, count: &mut u32) 
 }
 
 fn push_text(text: &mut String, count: &mut u32, bytes: &[u8]) {
-    let shown = String::from_utf8_lossy(bytes);
+    let shown = pdf_engine::decode_pdf_text(bytes);
     *count = count.saturating_add(char_count(&shown));
     text.push_str(&shown);
 }
@@ -1141,6 +1143,45 @@ fn ensure_ocr_font(
     let slot = font_slot(document, page_id)?;
     match slot {
         FontSlot::MissingResources => {
+            if let Some(mut resources) = inherited_resources(document, page_id) {
+                let font_ref = match resources.get(b"Font") {
+                    Ok(Object::Reference(id)) => Some(*id),
+                    Ok(Object::Dictionary(_)) => {
+                        if let Ok(Object::Dictionary(fonts)) = resources.get_mut(b"Font") {
+                            fonts.set("APOcr", Object::Reference(font_id));
+                        }
+                        None
+                    }
+                    Err(_) => {
+                        let mut fonts = Dictionary::new();
+                        fonts.set("APOcr", Object::Reference(font_id));
+                        resources.set("Font", Object::Dictionary(fonts));
+                        None
+                    }
+                    Ok(_) => {
+                        return Err(DeskError::Pdf(
+                            "Font resource is not a dictionary.".to_string(),
+                        ));
+                    }
+                };
+                let page = document
+                    .get_object_mut(page_id)
+                    .map_err(|_| DeskError::Pdf("Page object is missing.".to_string()))?;
+                let dict = page.as_dict_mut().map_err(|_| {
+                    DeskError::Pdf("Page object is not a dictionary.".to_string())
+                })?;
+                dict.set("Resources", Object::Dictionary(resources));
+                if let Some(id) = font_ref {
+                    let object = document
+                        .get_object_mut(id)
+                        .map_err(|_| DeskError::Pdf("Font dictionary is missing.".to_string()))?;
+                    let fonts = object.as_dict_mut().map_err(|_| {
+                        DeskError::Pdf("Font resource is not a dictionary.".to_string())
+                    })?;
+                    fonts.set("APOcr", Object::Reference(font_id));
+                }
+                return Ok(());
+            }
             let page = document
                 .get_object_mut(page_id)
                 .map_err(|_| DeskError::Pdf("Page object is missing.".to_string()))?;
@@ -1184,6 +1225,14 @@ fn ensure_ocr_font(
             Ok(())
         }
     }
+}
+
+fn inherited_resources(document: &Document, page_id: ObjectId) -> Option<Dictionary> {
+    let page = document.get_object(page_id).ok()?.as_dict().ok()?;
+    if page.get(b"Resources").is_ok() {
+        return None;
+    }
+    pdf_engine::page_resource_dict(document, page_id)
 }
 
 fn font_slot(document: &Document, page_id: ObjectId) -> Result<FontSlot, DeskError> {
@@ -1379,6 +1428,14 @@ mod tests {
         let margin = finding(&report, "page-1", "margin");
         assert!(margin.starts_with("left 72.0000 bottom "));
         assert!(margin.contains(" right 510.0000 top 60.0000"));
+        let utf16 = letter_pdf_bytes(&utf16_hello());
+        let utf16_report = inspect_pdf(&utf16, "utf16.pdf", EVAL_KEY_UNEXPIRED).expect("utf16");
+        assert_eq!(utf16_report.pages[0].text_char_count, 2);
+        assert!(utf16_report.has_text_layer);
+        assert!(!utf16_report.needs_ocr);
+        let utf16_text = apply_local_ocr(&utf16, EVAL_KEY_UNEXPIRED, &[]).expect("utf16 text");
+        assert_eq!(utf16_text.result.extracted_text, "Hi");
+        assert_eq!(utf16_text.result.text_char_count, 2);
         assert!(report.findings.iter().any(|item| {
             item.scope == "page-1" && item.kind == "margin" && item.detail == "under 72 points"
         }));
@@ -1402,7 +1459,18 @@ mod tests {
             .expect("finding")
     }
 
+    fn utf16_hello() -> Vec<u8> {
+        let mut content = b"BT /F1 12 Tf 72 720 Td (".to_vec();
+        content.extend_from_slice(&[0xfe, 0xff, 0x00, b'H', 0x00, b'i']);
+        content.extend_from_slice(b") Tj ET");
+        content
+    }
+
     fn letter_pdf(content: &str) -> Vec<u8> {
+        letter_pdf_bytes(content.as_bytes())
+    }
+
+    fn letter_pdf_bytes(content: &[u8]) -> Vec<u8> {
         let mut document = Document::with_version("1.4");
         let pages_id = document.new_object_id();
         let page_id = document.new_object_id();
@@ -1413,7 +1481,7 @@ mod tests {
         });
         let content_id = document.add_object(lopdf::Stream::new(
             lopdf::dictionary!(),
-            content.as_bytes().to_vec(),
+            content.to_vec(),
         ));
         let mut fonts = Dictionary::new();
         fonts.set("F1", Object::Reference(font_id));
@@ -1443,5 +1511,76 @@ mod tests {
         let mut bytes = Vec::new();
         document.save_to(&mut bytes).expect("sample pdf");
         bytes
+    }
+
+    #[test]
+    fn ocr_keeps_inherited_image_resources() {
+        let mut document = Document::with_version("1.4");
+        let pages_id = document.new_object_id();
+        let page_id = document.new_object_id();
+        let image_id = document.add_object(lopdf::Stream::new(
+            lopdf::dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8
+            },
+            b"SCANPAGE".to_vec(),
+        ));
+        let content_id = document.add_object(lopdf::Stream::new(
+            lopdf::dictionary!(),
+            b"q 100 0 0 100 72 700 cm /Im1 Do Q".to_vec(),
+        ));
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Im1", Object::Reference(image_id));
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut page = Dictionary::new();
+        page.set("Type", "Page");
+        page.set("Parent", Object::Reference(pages_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![0.into(), 0.into(), 612.into(), 792.into()]),
+        );
+        page.set("Contents", Object::Reference(content_id));
+        document.set_object(page_id, page);
+        let mut pages = Dictionary::new();
+        pages.set("Type", "Pages");
+        pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        pages.set("Count", 1);
+        pages.set("Resources", Object::Dictionary(resources));
+        document.set_object(pages_id, pages);
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", "Catalog");
+        catalog.set("Pages", Object::Reference(pages_id));
+        let catalog_id = document.add_object(catalog);
+        document.trailer.set("Root", Object::Reference(catalog_id));
+        let mut input = Vec::new();
+        document.save_to(&mut input).expect("inherited image");
+
+        let ocr = apply_local_ocr(
+            &input,
+            EVAL_KEY_UNEXPIRED,
+            &[PageText {
+                page: 1,
+                text: "ACCOUNT 100".to_string(),
+            }],
+        )
+        .expect("ocr");
+        let loaded = Document::load_mem(&ocr.bytes).expect("reload");
+        let stamped_page = *loaded.get_pages().get(&1).unwrap();
+        let page = loaded.get_object(stamped_page).unwrap().as_dict().unwrap();
+        let resources = page.get(b"Resources").unwrap().as_dict().unwrap();
+        let xobjects = resources.get(b"XObject").unwrap().as_dict().unwrap();
+        assert!(xobjects.get(b"Im1").is_ok());
+        let fonts = resources.get(b"Font").unwrap().as_dict().unwrap();
+        assert!(fonts.get(b"APOcr").is_ok());
+        let image_id = xobjects.get(b"Im1").unwrap().as_reference().unwrap();
+        let image = loaded.get_object(image_id).unwrap().as_stream().unwrap();
+        let plain = image.get_plain_content().expect("image");
+        assert!(plain.windows(8).any(|window| window == b"SCANPAGE"));
+        assert!(ocr.result.extracted_text.contains("ACCOUNT 100"));
     }
 }

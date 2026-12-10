@@ -1073,6 +1073,159 @@ fn true_redaction_and_certificate_are_stable_offline() {
 }
 
 #[test]
+fn rotated_text_and_form_xobjects_are_scoped_offline() {
+    let input = rotated_form_pdf();
+    let spec = redaction_spec(vec![
+        RedactionBox {
+            page: 1,
+            x: 60.0,
+            y: 690.0,
+            width: 220.0,
+            height: 130.0,
+        },
+        RedactionBox {
+            page: 1,
+            x: 90.0,
+            y: 590.0,
+            width: 170.0,
+            height: 40.0,
+        },
+    ]);
+    let expired = redact_pdf_bytes(&input, EVAL_KEY_EXPIRED, spec.clone()).unwrap_err();
+    assert_eq!(expired.to_string(), "License key expired.");
+    let redacted = redact_pdf_bytes(&input, EVAL_KEY_UNEXPIRED, spec.clone()).expect("redact");
+    let repeated = redact_pdf_bytes(&input, EVAL_KEY_UNEXPIRED, spec).expect("redact again");
+    assert_eq!(repeated.bytes, redacted.bytes);
+    assert_eq!(repeated.attestation.signature_hex, redacted.attestation.signature_hex);
+    assert_eq!(redacted.attestation.payload.algorithm, "Ed25519");
+    assert_eq!(redacted.attestation.payload.seat, "ALPHA-01");
+    assert_eq!(redacted.attestation.payload.redaction_count, 2);
+    assert_eq!(
+        redacted.attestation.payload.input_sha256,
+        sha256_hex(&input)
+    );
+    assert_eq!(
+        redacted.attestation.payload.output_sha256,
+        sha256_hex(&redacted.bytes)
+    );
+    let plain = stream_plain(&redacted.bytes);
+    for marker in ["TURNSECRET", "SCALED", "FORMSECRET", "FORMHIDDEN"] {
+        assert!(!contains_bytes(&plain, marker.as_bytes()), "{marker}");
+    }
+    for marker in ["TURNKEEP", "PLAINKEEP", "FORMKEEP"] {
+        assert!(contains_bytes(&plain, marker.as_bytes()), "{marker}");
+    }
+    let before = text_inside_boxes(&page_content(&input), &redacted_boxes()).expect("before");
+    assert!(before.iter().any(|text| text == "SCALED"));
+    assert!(before.iter().any(|text| text == "TURNSECRET"));
+    assert!(!before.iter().any(|text| text == "TURNKEEP"));
+    assert!(!before.iter().any(|text| text == "PLAINKEEP"));
+    let after = text_inside_boxes(&page_content(&redacted.bytes), &redacted_boxes()).expect("after");
+    assert!(after.is_empty());
+    let certificate = certificate_pdf(&redacted.attestation).expect("certificate");
+    let verified = verify_certificate_pdf(&certificate, &redacted.bytes).expect("verify");
+    assert_eq!(verified.detail, "Signature matches.");
+}
+
+fn redacted_boxes() -> Vec<RedactionBox> {
+    vec![
+        RedactionBox {
+            page: 1,
+            x: 60.0,
+            y: 690.0,
+            width: 220.0,
+            height: 130.0,
+        },
+        RedactionBox {
+            page: 1,
+            x: 90.0,
+            y: 590.0,
+            width: 170.0,
+            height: 40.0,
+        },
+    ]
+}
+
+fn rotated_form_pdf() -> Vec<u8> {
+    let mut document = Document::with_version("1.4");
+    let font_id = document.add_object(lopdf::dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica"
+    });
+    let mut near_fonts = Dictionary::new();
+    near_fonts.set("F1", Object::Reference(font_id));
+    let mut near_resources = Dictionary::new();
+    near_resources.set("Font", Object::Dictionary(near_fonts));
+    let mut near_dict = Dictionary::new();
+    near_dict.set("Type", "XObject");
+    near_dict.set("Subtype", "Form");
+    near_dict.set("FormType", 1);
+    near_dict.set(
+        "BBox",
+        Object::Array(vec![0.into(), 0.into(), 200.into(), 40.into()]),
+    );
+    near_dict.set("Resources", Object::Dictionary(near_resources));
+    let near = document.add_object(lopdf::Stream::new(
+        near_dict,
+        b"BT /F1 12 Tf 8 8 Td (FORMSECRET) Tj ET".to_vec(),
+    ));
+    let mut far_fonts = Dictionary::new();
+    far_fonts.set("F1", Object::Reference(font_id));
+    let mut far_resources = Dictionary::new();
+    far_resources.set("Font", Object::Dictionary(far_fonts));
+    let mut far_dict = Dictionary::new();
+    far_dict.set("Type", "XObject");
+    far_dict.set("Subtype", "Form");
+    far_dict.set("FormType", 1);
+    far_dict.set(
+        "BBox",
+        Object::Array(vec![0.into(), 0.into(), 180.into(), 40.into()]),
+    );
+    far_dict.set("Resources", Object::Dictionary(far_resources));
+    let far = document.add_object(lopdf::Stream::new(
+        far_dict,
+        b"/Span <</ActualText (FORMHIDDEN)>> BDC\nBT /F1 12 Tf 4 4 Td (FORMKEEP) Tj ET\nEMC".to_vec(),
+    ));
+    let mut fonts = Dictionary::new();
+    fonts.set("F1", Object::Reference(font_id));
+    let mut xobjects = Dictionary::new();
+    xobjects.set("Near", Object::Reference(near));
+    xobjects.set("Far", Object::Reference(far));
+    let mut resources = Dictionary::new();
+    resources.set("Font", Object::Dictionary(fonts));
+    resources.set("XObject", Object::Dictionary(xobjects));
+    let content = b"q 1 0 0 1 100 600 cm 2 0 0 2 0 0 cm BT /F1 12 Tf 0 0 Td (SCALED) Tj ET Q\nBT /F1 12 Tf 0 1 -1 0 400 120 Tm (TURNKEEP) Tj ET\nBT /F1 12 Tf 0 1 -1 0 100 720 Tm (TURNSECRET) Tj ET\nBT /F1 12 Tf 72 100 Td (PLAINKEEP) Tj ET\nq 1 0 0 1 70 700 cm /Near Do Q\nq 1 0 0 1 380 80 cm /Far Do Q";
+    let content_id = document.add_object(lopdf::Stream::new(Dictionary::new(), content.to_vec()));
+    let pages_id = document.new_object_id();
+    let page_id = document.new_object_id();
+    let mut page = Dictionary::new();
+    page.set("Type", "Page");
+    page.set("Parent", Object::Reference(pages_id));
+    page.set(
+        "MediaBox",
+        Object::Array(vec![0.into(), 0.into(), 612.into(), 792.into()]),
+    );
+    page.set("Contents", Object::Reference(content_id));
+    page.set("Resources", Object::Dictionary(resources));
+    document.set_object(page_id, page);
+    let mut pages = Dictionary::new();
+    pages.set("Type", "Pages");
+    pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+    pages.set("Count", 1);
+    document.set_object(pages_id, pages);
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", "Catalog");
+    catalog.set("Pages", Object::Reference(pages_id));
+    let catalog_id = document.add_object(catalog);
+    document.trailer.set("Root", Object::Reference(catalog_id));
+    document.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).expect("rotated form pdf");
+    bytes
+}
+
+#[test]
 fn offline_preflight_and_redact_commands_write_local_files() {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1291,5 +1444,84 @@ fn read_back_mismatch_and_offline_ed25519_cover_desk_paths() {
     for module_id in licensing::PRODUCTION_DESK_MODULE_IDS {
         assert!(grant.allows(module_id));
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_paths_and_equal_length_read_back_stay_local() {
+    let err = run_offline(&[
+        "stamp".to_string(),
+        "--output".to_string(),
+        "out.pdf".to_string(),
+        "--output".to_string(),
+        "other.pdf".to_string(),
+        "--key".to_string(),
+        EVAL_KEY_UNEXPIRED.to_string(),
+        "--input".to_string(),
+        "in.pdf".to_string(),
+        "--prefix".to_string(),
+        "EX".to_string(),
+        "--start".to_string(),
+        "1".to_string(),
+        "--padding".to_string(),
+        "4".to_string(),
+    ])
+    .unwrap_err();
+    assert_eq!(err.to_string(), "Duplicate --output.");
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ap-desk-edges-{stamp}"));
+    fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("stamped.pdf");
+    let input = sample_pdf_pages(1);
+    let stamped = stamp_pdf_bytes(
+        &input,
+        EVAL_KEY_UNEXPIRED,
+        bates_config("EX", 1, 4, ""),
+        "motion.pdf",
+        output.to_str().unwrap(),
+        None,
+    )
+    .expect("stamp");
+    let mut same_length = stamped.bytes.clone();
+    same_length[0] ^= 0x01;
+    let mismatch = confirm_index_digests(
+        &stamped.row,
+        &input,
+        &input,
+        &stamped.bytes,
+        &same_length,
+    )
+    .unwrap_err();
+    assert_eq!(
+        mismatch.to_string(),
+        "Read-back bytes do not match the hashed bytes."
+    );
+    let same_path = run_offline(&[
+        "stamp".to_string(),
+        "--key".to_string(),
+        EVAL_KEY_UNEXPIRED.to_string(),
+        "--input".to_string(),
+        dir.join("in.pdf").display().to_string(),
+        "--output".to_string(),
+        output.display().to_string(),
+        "--manifest".to_string(),
+        output.display().to_string(),
+        "--prefix".to_string(),
+        "EX".to_string(),
+        "--start".to_string(),
+        "1".to_string(),
+        "--padding".to_string(),
+        "4".to_string(),
+    ])
+    .unwrap_err();
+    assert_eq!(
+        same_path.to_string(),
+        "Output and manifest must be different files."
+    );
+    assert!(!output.exists());
     let _ = fs::remove_dir_all(&dir);
 }

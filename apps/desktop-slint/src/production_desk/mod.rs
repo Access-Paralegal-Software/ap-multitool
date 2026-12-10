@@ -456,12 +456,21 @@ pub fn run_offline(args: &[String]) -> Result<(), DeskError> {
 fn run_scrub(args: &[String]) -> Result<(), DeskError> {
     let scrub = parse_scrub_args(args)?;
     require_module(scrub.key, licensing::MODULE_METADATA_SCRUBBER)?;
+    if let Some(report) = scrub.report {
+        reject_same_path("Output", scrub.output, "report", report)?;
+        reject_same_path("Input", scrub.input, "report", report)?;
+    }
     let input = fs::read(scrub.input).map_err(|err| io_message("read the input file", err))?;
     let scrubbed = metadata_scrubber::scrub_pdf_bytes(&input, scrub.key)?;
-    write_bytes(scrub.output, &scrubbed.bytes)?;
-    if let Some(report_path) = scrub.report {
-        write_json(report_path, &scrubbed.report)?;
+    let report_body = match scrub.report {
+        Some(_) => Some(json_bytes(&scrubbed.report)?),
+        None => None,
+    };
+    let mut files = vec![(scrub.output, scrubbed.bytes.as_slice())];
+    if let (Some(path), Some(body)) = (scrub.report, report_body.as_ref()) {
+        files.push((path, body));
     }
+    write_local_files(&files)?;
     println!("{}", scrubbed.report.summary);
     Ok(())
 }
@@ -494,6 +503,10 @@ fn run_stamp(args: &[String]) -> Result<(), DeskError> {
         ],
     )?;
     require_module(key, licensing::MODULE_BATES_STAMP)?;
+    if let Some(manifest_path) = manifest {
+        reject_same_path("Output", output, "manifest", manifest_path)?;
+        reject_same_path("Input", input, "manifest", manifest_path)?;
+    }
     let page_range = match pages {
         Some(value) => Some(parse_stamp_pages(value)?),
         None => None,
@@ -578,16 +591,25 @@ fn run_ocr(args: &[String]) -> Result<(), DeskError> {
         &flags,
         &["--key", "--input", "--output", "--report", "--text"],
     )?;
+    if let Some(report_path) = report {
+        reject_same_path("Output", output, "report", report_path)?;
+        reject_same_path("Input", input, "report", report_path)?;
+    }
     let mut pages = Vec::new();
     for value in repeat_values(&flags, "--text") {
         pages.push(parse_page_text(value)?);
     }
     let bytes = fs::read(input).map_err(|err| io_message("read the input file", err))?;
     let recognized = preflight_ocr::apply_local_ocr(&bytes, key, &pages)?;
-    write_bytes(output, &recognized.bytes)?;
-    if let Some(report_path) = report {
-        write_json(report_path, &recognized.result)?;
+    let report_body = match report {
+        Some(_) => Some(json_bytes(&recognized.result)?),
+        None => None,
+    };
+    let mut files = vec![(output, recognized.bytes.as_slice())];
+    if let (Some(path), Some(body)) = (report, report_body.as_ref()) {
+        files.push((path, body));
     }
+    write_local_files(&files)?;
     println!("{}", recognized.result.detail);
     Ok(())
 }
@@ -613,6 +635,13 @@ fn run_redact(args: &[String]) -> Result<(), DeskError> {
     if boxes.is_empty() {
         return Err(DeskError::Invalid("Missing --box.".to_string()));
     }
+    reject_same_path("Output", output, "certificate", cert)?;
+    reject_same_path("Input", input, "certificate", cert)?;
+    if let Some(report_path) = report {
+        reject_same_path("Output", output, "report", report_path)?;
+        reject_same_path("Input", input, "report", report_path)?;
+        reject_same_path("Certificate", cert, "report", report_path)?;
+    }
     let bytes = fs::read(input).map_err(|err| io_message("read the input file", err))?;
     let redacted = redaction_cert::redact_pdf_bytes(
         &bytes,
@@ -623,10 +652,39 @@ fn run_redact(args: &[String]) -> Result<(), DeskError> {
         },
     )?;
     let certificate = redaction_cert::certificate_pdf(&redacted.attestation)?;
-    write_bytes(output, &redacted.bytes)?;
-    write_bytes(cert, &certificate)?;
-    if let Some(report_path) = report {
-        write_json(report_path, &redacted.attestation)?;
+    let report_body = match report {
+        Some(_) => Some(json_bytes(&redacted.attestation)?),
+        None => None,
+    };
+    let mut files = vec![(output, redacted.bytes.as_slice()), (cert, certificate.as_slice())];
+    if let (Some(path), Some(body)) = (report, report_body.as_ref()) {
+        files.push((path, body));
+    }
+    write_local_files(&files)?;
+    let stored_pdf = match fs::read(output) {
+        Ok(stored) => stored,
+        Err(err) => {
+            remove_paths(&files);
+            return Err(io_message("read the output file", err));
+        }
+    };
+    let stored_cert = match fs::read(cert) {
+        Ok(stored) => stored,
+        Err(err) => {
+            remove_paths(&files);
+            return Err(io_message("read the output file", err));
+        }
+    };
+    match redaction_cert::verify_certificate_pdf(&stored_cert, &stored_pdf) {
+        Ok(result) if result.detail == "Signature matches." => {}
+        Ok(result) => {
+            remove_paths(&files);
+            return Err(DeskError::Invalid(result.detail));
+        }
+        Err(err) => {
+            remove_paths(&files);
+            return Err(err);
+        }
     }
     println!(
         "Redaction certificate\nInput SHA-256: {}\nOutput SHA-256: {}\nSignature: {}",
@@ -675,6 +733,9 @@ fn optional_single<'a>(flags: &FlagSet<'a>, name: &str) -> Result<Option<&'a str
     let mut found = None;
     for (flag, value) in &flags.singles {
         if *flag == name {
+            if found.is_some() {
+                return Err(DeskError::Invalid(format!("Duplicate {name}.")));
+            }
             found = Some(*value);
         }
     }
@@ -756,6 +817,60 @@ fn write_bytes(path: &str, bytes: &[u8]) -> Result<(), DeskError> {
     commit_local_bytes(path, bytes, bytes)
 }
 
+fn write_local_files(files: &[(&str, &[u8])]) -> Result<(), DeskError> {
+    let mut written = Vec::new();
+    for (path, bytes) in files {
+        if let Err(err) = write_bytes(path, bytes) {
+            remove_written(&written);
+            return Err(err);
+        }
+        written.push((*path).to_string());
+    }
+    Ok(())
+}
+
+fn remove_paths(files: &[(&str, &[u8])]) {
+    for (path, _) in files.iter().rev() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn remove_written(paths: &[String]) {
+    for path in paths.iter().rev() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn reject_same_path(
+    left_label: &str,
+    left_path: &str,
+    right_label: &str,
+    right_path: &str,
+) -> Result<(), DeskError> {
+    if paths_match(left_path, right_path) {
+        Err(DeskError::Invalid(format!(
+            "{left_label} and {right_label} must be different files."
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn paths_match(left: &str, right: &str) -> bool {
+    path_key(left) == path_key(right)
+}
+
+fn path_key(path: &str) -> String {
+    let mut parts = Vec::new();
+    for segment in path.split(['\\', '/']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        parts.push(segment.to_ascii_lowercase());
+    }
+    parts.join("/")
+}
+
 /// Hash `bytes`, require `read_back` to have the same length, then write the file.
 ///
 /// A length mismatch returns before any output file is created.
@@ -833,9 +948,13 @@ pub(crate) fn checked_sha256_read_back(
 }
 
 fn write_json<T: serde::Serialize>(path: &str, value: &T) -> Result<(), DeskError> {
+    write_bytes(path, &json_bytes(value)?)
+}
+
+fn json_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, DeskError> {
     let body = serde_json::to_string_pretty(value)
         .map_err(|err| DeskError::Pdf(format!("Could not encode the report: {err}")))?;
-    write_bytes(path, format!("{body}\n").as_bytes())
+    Ok(format!("{body}\n").into_bytes())
 }
 
 struct ScrubArgs<'a> {
@@ -864,10 +983,10 @@ fn parse_scrub_args(args: &[String]) -> Result<ScrubArgs<'_>, DeskError> {
             return Err(DeskError::Invalid(format!("Missing value for {flag}.")));
         };
         match flag {
-            "--key" => key = Some(value.as_str()),
-            "--input" => input = Some(value.as_str()),
-            "--output" => output = Some(value.as_str()),
-            "--report" => report = Some(value.as_str()),
+            "--key" => assign_once(&mut key, "--key", value.as_str())?,
+            "--input" => assign_once(&mut input, "--input", value.as_str())?,
+            "--output" => assign_once(&mut output, "--output", value.as_str())?,
+            "--report" => assign_once(&mut report, "--report", value.as_str())?,
             _ => return Err(DeskError::Invalid(format!("Unknown argument {flag}."))),
         }
         index += 2;
@@ -879,6 +998,18 @@ fn parse_scrub_args(args: &[String]) -> Result<ScrubArgs<'_>, DeskError> {
         output: output.ok_or_else(|| DeskError::Invalid("Missing --output.".to_string()))?,
         report,
     })
+}
+
+fn assign_once<'a>(
+    slot: &mut Option<&'a str>,
+    flag: &str,
+    value: &'a str,
+) -> Result<(), DeskError> {
+    if slot.is_some() {
+        return Err(DeskError::Invalid(format!("Duplicate {flag}.")));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 fn parse_whole_number(value: &str, label: &str) -> Result<u32, DeskError> {
@@ -994,6 +1125,50 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.to_string(), "License key is not valid.");
         assert!(!stamp_out.exists());
+    }
+
+    #[test]
+    fn duplicate_flags_and_same_paths_do_not_write() {
+        let err = run_offline(&[
+            "scrub".to_string(),
+            "--key".to_string(),
+            "one".to_string(),
+            "--key".to_string(),
+            "two".to_string(),
+            "--input".to_string(),
+            "in.pdf".to_string(),
+            "--output".to_string(),
+            "out.pdf".to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Duplicate --key.");
+
+        let output = std::env::temp_dir().join(format!(
+            "ap-desk-same-path-{}.pdf",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&output);
+        let err = run_offline(&[
+            "redact".to_string(),
+            "--key".to_string(),
+            crate::licensing::EVAL_KEY_UNEXPIRED.to_string(),
+            "--input".to_string(),
+            "missing.pdf".to_string(),
+            "--output".to_string(),
+            output.display().to_string(),
+            "--cert".to_string(),
+            output.display().to_string(),
+            "--reason".to_string(),
+            "Account number".to_string(),
+            "--box".to_string(),
+            "1,1,1,2,2".to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Output and certificate must be different files."
+        );
+        assert!(!output.exists());
     }
 
     #[test]

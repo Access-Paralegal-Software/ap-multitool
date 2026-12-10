@@ -127,10 +127,21 @@ impl LicenseManager {
 
         let json = serde_json::to_string_pretty(&cache).map_err(|e| e.to_string())?;
         let written = json.len() as u64;
+        let written_sha = crate::pdf_engine::sha256_hex(json.as_bytes());
         fs::write(&self.cache_path, &json)
             .map_err(|e| format!("Could not save the license file: {e}"))?;
-        let digest = crate::pdf_engine::hash_file_sha256(&self.cache_path)?;
-        confirm_saved_byte_count(digest.byte_count, written)?;
+        let digest = match crate::pdf_engine::hash_file_sha256(&self.cache_path) {
+            Ok(digest) => digest,
+            Err(err) => {
+                let _ = fs::remove_file(&self.cache_path);
+                return Err(err);
+            }
+        };
+        if let Err(err) = confirm_saved_bytes(digest.byte_count, written, &digest.sha256_hex, &written_sha)
+        {
+            let _ = fs::remove_file(&self.cache_path);
+            return Err(err);
+        }
         Ok(badge_for(&claims))
     }
 
@@ -173,6 +184,23 @@ fn confirm_saved_byte_count(hashed_count: u64, written: u64) -> Result<(), Strin
         Err(format!(
             "Could not save the license file. Hashed byte count {hashed_count}. Written byte count {written}."
         ))
+    }
+}
+
+fn confirm_saved_bytes(
+    hashed_count: u64,
+    written: u64,
+    hashed_sha: &str,
+    written_sha: &str,
+) -> Result<(), String> {
+    confirm_saved_byte_count(hashed_count, written)?;
+    if hashed_sha == written_sha {
+        Ok(())
+    } else {
+        Err(
+            "Could not save the license file. Read-back bytes do not match the saved bytes."
+                .to_string(),
+        )
     }
 }
 
