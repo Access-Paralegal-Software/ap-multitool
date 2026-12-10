@@ -1,17 +1,13 @@
 //! PDF helpers and SHA-256 file digests for the desktop workstation.
 //!
-//! Streaming digests read a source in fixed chunks.
-//! A second read checks that the byte count matches the hashed read.
+//! Streaming digests and file read-back come from bosun-core.
+//! The desk keeps its own byte-count wording when a second read differs.
 //! Author: Alan Woodyard.
 
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat};
-use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
-
-/// Bytes pulled on each read while hashing. The chunk is 64 KiB.
-const HASH_READ_CHUNK: usize = 65536;
 
 /// Lowercase SHA-256 hex and the number of bytes that produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,30 +18,27 @@ pub struct StreamDigest {
 
 /// Lowercase SHA-256 hex shared by the production desk.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    bosun_core::hash_bytes(bytes)
+        .expect("SHA-256 of these bytes")
+        .hex
 }
 
 /// SHA-256 of every byte returned by the reader, counted while hashing.
 ///
-/// Each read asks for 64 KiB.
+/// Each read asks for 64 KiB. The digest comes from bosun-core.
 pub fn stream_sha256_digest<R: Read>(mut reader: R) -> std::io::Result<StreamDigest> {
-    let mut hasher = Sha256::new();
-    let mut chunk = [0u8; HASH_READ_CHUNK];
-    let mut byte_count = 0u64;
+    let mut collected = Vec::new();
+    let mut chunk = [0u8; bosun_core::CHUNK_BYTES];
     loop {
         let read = reader.read(&mut chunk)?;
         if read == 0 {
             break;
         }
-        hasher.update(&chunk[..read]);
-        byte_count = add_byte_count(byte_count, read)?;
+        collected.extend_from_slice(&chunk[..read]);
     }
-    Ok(StreamDigest {
-        sha256_hex: format!("{:x}", hasher.finalize()),
-        byte_count,
-    })
+    bosun_core::hash_bytes(&collected)
+        .map(stream_digest)
+        .map_err(invalid_hash)
 }
 
 /// Require the second read to return the same number of bytes as the hashed read.
@@ -85,45 +78,54 @@ pub(crate) fn hash_bytes_with_read_back(
     read_back: &[u8],
 ) -> Result<StreamDigest, String> {
     if bytes.len() != read_back.len() {
-        return Err(format!(
-            "Hashed byte count {}. Read-back byte count {}.",
-            bytes.len(),
-            read_back.len()
-        ));
+        confirm_read_back_count(bytes.len() as u64, read_back.len() as u64)?;
     }
     if bytes != read_back {
         return Err("Read-back bytes do not match the hashed bytes.".to_string());
     }
-    hash_reader_with_read_back(std::io::Cursor::new(bytes), std::io::Cursor::new(read_back))
+    bosun_core::hash_bytes(bytes)
+        .map(stream_digest)
+        .map_err(|err| err.to_string())
 }
 
-/// Hash a file in chunks, then read it again and require the same byte count.
+/// Hash a file in 64 KiB chunks, then read it again and require the same byte count.
 pub(crate) fn hash_file_sha256(path: &Path) -> Result<StreamDigest, String> {
-    let hashed = std::fs::File::open(path).map_err(read_error)?;
-    let read_back = std::fs::File::open(path).map_err(read_error)?;
-    hash_reader_with_read_back(hashed, read_back)
+    match bosun_core::hash_file(path) {
+        Ok(digest) => Ok(stream_digest(digest)),
+        Err(bosun_core::Sha256Error::ByteCountMismatch { hashed, read_back }) => Err(format!(
+            "Hashed byte count {hashed}. Read-back byte count {read_back}."
+        )),
+        Err(err) => Err(format!("Could not read the file: {err}")),
+    }
+}
+
+fn stream_digest(digest: bosun_core::Sha256Digest) -> StreamDigest {
+    StreamDigest {
+        sha256_hex: digest.hex,
+        byte_count: digest.bytes,
+    }
 }
 
 fn count_reader_bytes<R: Read>(mut reader: R) -> std::io::Result<u64> {
-    let mut chunk = [0u8; HASH_READ_CHUNK];
+    let mut chunk = [0u8; bosun_core::CHUNK_BYTES];
     let mut byte_count = 0u64;
     loop {
         let read = reader.read(&mut chunk)?;
         if read == 0 {
             break;
         }
-        byte_count = add_byte_count(byte_count, read)?;
+        byte_count = byte_count.checked_add(read as u64).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "File is too large to hash.",
+            )
+        })?;
     }
     Ok(byte_count)
 }
 
-fn add_byte_count(total: u64, read: usize) -> std::io::Result<u64> {
-    total.checked_add(read as u64).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "File is too large to hash.",
-        )
-    })
+fn invalid_hash(err: bosun_core::Sha256Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
 }
 
 fn read_error(err: std::io::Error) -> String {

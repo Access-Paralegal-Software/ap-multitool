@@ -1,20 +1,19 @@
 //! Offline checks for the shared canonical vector fixture.
 //!
-//! Streaming SHA-256 reads 64 KiB chunks and must match the fixture digests.
-//! A second read with a different byte count is rejected. Ed25519 checks use
-//! the RFC 8032 public keys in the fixture.
+//! SHA-256 and Ed25519 checks call bosun-core.
+//! The fixture attribution is Alan Woodyard.
 //! Author: Alan Woodyard.
 
 use std::io::{Cursor, Read};
 
 use ap_desktop_slint::licensing;
 use ap_desktop_slint::pdf_engine;
+use bosun_core::CHUNK_BYTES;
 use serde::Deserialize;
 
 const FIXTURE: &str = include_str!("../../../fixtures/canonical-vectors.json");
 const SCHEMA: &str = "marlinspike.canonical-vectors.v1";
 const ATTRIBUTION: &str = "Copyright (c) 2026 Alan Woodyard <aewoodyard@gmail.com>";
-const SHA_CHUNK: usize = 65536;
 const SHA_LABELS: [&str; 4] = ["empty", "abc", "nist-448-bit", "chunk-boundary"];
 const ED_LABELS: [&str; 3] = ["rfc8032-empty", "rfc8032-one-byte", "rfc8032-two-byte"];
 
@@ -192,6 +191,11 @@ fn canonical_vectors_match_streaming_sha256_read_back_and_ed25519() {
         );
         let material = sha_material(vector);
         assert_eq!(material.len() as u64, vector.bytes, "{}", vector.label);
+        assert_eq!(CHUNK_BYTES, 65536);
+
+        let shared = bosun_core::hash_bytes(&material).expect(&vector.label);
+        assert_eq!(shared.bytes, vector.bytes, "{}", vector.label);
+        assert_eq!(shared.hex, vector.digest, "{}", vector.label);
 
         let mut reader = ProbeReader {
             data: &material,
@@ -201,15 +205,15 @@ fn canonical_vectors_match_streaming_sha256_read_back_and_ed25519() {
         };
         let digest = pdf_engine::stream_sha256_digest(&mut reader).expect(&vector.label);
         assert!(
-            reader.asked.iter().all(|size| *size == SHA_CHUNK),
+            reader.asked.iter().all(|size| *size == CHUNK_BYTES),
             "{} reads must ask for 64 KiB",
             vector.label
         );
         let updates = reader.returned.iter().filter(|size| **size > 0).count();
-        let expected_updates = material.len().div_ceil(SHA_CHUNK);
+        let expected_updates = material.len().div_ceil(CHUNK_BYTES);
         assert_eq!(updates, expected_updates, "{}", vector.label);
-        assert_eq!(digest.byte_count, vector.bytes, "{}", vector.label);
-        assert_eq!(digest.sha256_hex, vector.digest, "{}", vector.label);
+        assert_eq!(digest.byte_count, shared.bytes, "{}", vector.label);
+        assert_eq!(digest.sha256_hex, shared.hex, "{}", vector.label);
         assert_eq!(digest.sha256_hex, pdf_engine::sha256_hex(&material));
 
         let matched = pdf_engine::hash_reader_with_read_back(
@@ -266,10 +270,14 @@ fn canonical_vectors_match_streaming_sha256_read_back_and_ed25519() {
         pdf_engine::stream_sha256_digest(&mut boundary_reader).expect("chunk-boundary");
     assert_eq!(
         boundary_reader.returned,
-        vec![SHA_CHUNK, 1, 0],
+        vec![CHUNK_BYTES, 1, 0],
         "65537 bytes cross one 64 KiB read"
     );
     assert_eq!(boundary_digest.sha256_hex, boundary.digest);
+    let shared_boundary = bosun_core::hash_bytes(&boundary_bytes).expect("chunk-boundary");
+    assert_eq!(shared_boundary.bytes, boundary.bytes);
+    assert_eq!(shared_boundary.hex, boundary.digest);
+    assert_eq!(shared_boundary.updates, 2);
 
     for (vector, expected_label) in fixture.ed25519.iter().zip(ED_LABELS) {
         assert_eq!(vector.label, expected_label);
@@ -295,6 +303,21 @@ fn canonical_vectors_match_streaming_sha256_read_back_and_ed25519() {
         }
 
         let key_bytes: [u8; 32] = public_key.as_slice().try_into().expect("32 byte key");
+        let key = bosun_core::PublicKey::from_hex(&vector.public_key_hex)
+            .unwrap_or_else(|err| panic!("{}: {err}", vector.label));
+        key.verify(&message, &signature)
+            .unwrap_or_else(|err| panic!("{}: {err}", vector.label));
+        let from_pem = bosun_core::PublicKey::from_spki_pem(&vector.public_key_pem)
+            .unwrap_or_else(|err| panic!("{} pem: {err}", vector.label));
+        assert_eq!(
+            from_pem.to_spki_pem(),
+            vector.public_key_pem,
+            "{}",
+            vector.label
+        );
+        from_pem
+            .verify_hex(&message, &vector.signature_hex)
+            .unwrap_or_else(|err| panic!("{} pem verify: {err}", vector.label));
         assert!(
             licensing::verify_ed25519_with_key(&message, &signature, &key_bytes),
             "{}",
@@ -304,6 +327,11 @@ fn canonical_vectors_match_streaming_sha256_read_back_and_ed25519() {
         let mut tampered = signature.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
+        assert!(
+            key.verify(&message, &tampered).is_err(),
+            "{} must reject a changed signature",
+            vector.label
+        );
         assert!(
             !licensing::verify_ed25519_with_key(&message, &tampered, &key_bytes),
             "{} must reject a changed signature",

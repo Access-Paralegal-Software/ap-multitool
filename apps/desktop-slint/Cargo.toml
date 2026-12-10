@@ -3,7 +3,7 @@ name = "ap-desktop-slint"
 version = "1.0.1"
 edition = "2021"
 authors = ["Alan Woodyard"]
-description = "Access Paralegal desktop workstation. The Wave 1 production desk reads and writes local files for metadata scrubbing, Bates stamping, court preflight, local OCR text, and redaction certificates. Offline checks hash files with streaming SHA-256 and verify Ed25519 license payloads."
+description = "Access Paralegal desktop workstation. The Wave 1 production desk reads and writes local files for metadata scrubbing, Bates stamping, court preflight, local OCR text, and redaction certificates. Offline checks call bosun-core for streaming SHA-256 and raw Ed25519 verification."
 
 [lib]
 name = "ap_desktop_slint"
@@ -14,12 +14,12 @@ name = "ap-desktop-slint"
 path = "src/main.rs"
 
 [dependencies]
+bosun-core = { path = "../../../marlinspike/crates/bosun-core" }
 slint = { version = "1.7", features = ["renderer-femtovg", "compat-1-2"] }
 rayon = "1.10"
 crossbeam-channel = "0.5"
 rfd = "0.14"
 lopdf = "0.34"
-sha2 = "0.10"
 ed25519-dalek = "2"
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
