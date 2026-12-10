@@ -1,4 +1,10 @@
-﻿use slint::{ComponentHandle, ModelRc, VecModel};
+﻿//! Access Paralegal desktop window.
+//!
+//! Window callbacks load files, stamp Bates numbers, and activate a local license.
+//! The production-desk command calls the same local library.
+//! Author: Alan Woodyard.
+
+use slint::{ComponentHandle, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::Write;
@@ -6,10 +12,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
-slint::include_modules!();
+use ap_desktop_slint::licensing;
+use ap_desktop_slint::pdf_engine;
+use ap_desktop_slint::production_desk;
 
-mod pdf_engine;
-mod licensing;
+slint::include_modules!();
 
 fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
@@ -94,6 +101,16 @@ fn center_window_on_primary_monitor(title: &'static str) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("production-desk") {
+        let rest: Vec<String> = args.collect();
+        production_desk::run_offline(&rest)?;
+        return Ok(());
+    }
+    run_gui()
+}
+
+fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
     let app = AppWindow::new()?;
     let queue_items: Rc<RefCell<Vec<QueueItem>>> = Rc::new(RefCell::new(Vec::new()));
     let last_output_dir: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
