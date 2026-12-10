@@ -234,7 +234,17 @@ fi
 
 # ── NOTARIZATION_HOOK_END ───────────────────────────────────────────────────
 
+echo "Writing SHA-256 sidecar for $DMG_FILE"
+PY="python3"
+if [ -x ".venv/bin/python" ]; then
+    PY=".venv/bin/python"
+elif [ -x ".venv/Scripts/python.exe" ]; then
+    PY=".venv/Scripts/python.exe"
+fi
+"$PY" scripts/write_sha256_sidecar.py "$DMG_FILE"
+
 echo "=========================================================="
 echo "  Build finished."
 echo "  Output: $DMG_FILE"
+echo "  Checksum: ${DMG_FILE}.sha256"
 echo "=========================================================="

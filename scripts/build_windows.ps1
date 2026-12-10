@@ -71,8 +71,7 @@ if (Test-Path -Path $cliExe) {
 }
 
 # 5. Checksums for the native Windows x64 release executable.
-# Lines are "<sha256>  <filename>" in lowercase UTF-8 without BOM.
-# The filename is the basename only, never a drive path.
+# scripts/write_sha256_sidecar.py writes "<sha256>  <basename>" as UTF-8, no BOM, one LF.
 Write-Host "[5/5] Writing SHA-256 checksums..." -ForegroundColor Yellow
 $releaseFileName = "ap-multitool-v${Version}-windows-x64.exe"
 $releaseExe = Join-Path -Path "dist" -ChildPath $releaseFileName
@@ -81,12 +80,27 @@ if (-not (Test-Path -LiteralPath $releaseExe) -and (Test-Path -LiteralPath $slin
     Copy-Item -LiteralPath $slintRelease -Destination $releaseExe
 }
 if (Test-Path -LiteralPath $releaseExe) {
-    $sha256 = (Get-FileHash -LiteralPath $releaseExe -Algorithm SHA256).Hash.ToLowerInvariant()
-    $checksumLine = "$sha256  $releaseFileName`n"
-    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-    [System.IO.File]::WriteAllText((Join-Path -Path "dist" -ChildPath "$releaseFileName.sha256"), $checksumLine, $utf8NoBom)
-    [System.IO.File]::WriteAllText((Join-Path -Path "dist" -ChildPath "SHA256SUMS.txt"), $checksumLine, $utf8NoBom)
-    Write-Host "Wrote dist\$releaseFileName.sha256 and dist\SHA256SUMS.txt" -ForegroundColor Green
+    $python = Join-Path -Path (Get-Location) -ChildPath ".venv\Scripts\python.exe"
+    if (-not (Test-Path -LiteralPath $python)) {
+        $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $pythonCmd) {
+            Write-Host "Python was not found. SHA-256 sidecar was not written." -ForegroundColor Red
+            $allPassed = $false
+            $python = $null
+        } else {
+            $python = $pythonCmd.Source
+        }
+    }
+    if ($python) {
+        $sumsFile = Join-Path -Path "dist" -ChildPath "SHA256SUMS.txt"
+        & $python "scripts\write_sha256_sidecar.py" $releaseExe --also-sums $sumsFile
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "SHA-256 sidecar writer failed." -ForegroundColor Red
+            $allPassed = $false
+        } else {
+            Write-Host "Wrote dist\$releaseFileName.sha256 and dist\SHA256SUMS.txt" -ForegroundColor Green
+        }
+    }
 } else {
     Write-Host "Windows x64 executable missing: dist\$releaseFileName" -ForegroundColor Red
     $allPassed = $false

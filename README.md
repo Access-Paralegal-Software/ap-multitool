@@ -86,6 +86,8 @@ The Python CLI gate is a separate path. `enforce_offline_license_gate` calls `ev
 
 Checksum lines are `<lowercase sha256><two spaces><basename>`, UTF-8, no byte-order mark, and a single LF. The name is the file basename, never a drive path.
 
+`scripts/write_sha256_sidecar.py` is the shared writer for those lines. `scripts/build_windows.ps1` calls it for `ap-multitool-v1.0.1-windows-x64.exe` and copies that line to `dist\SHA256SUMS.txt`. `scripts/build_macos.sh` calls it for `dist/apmultitool` and any `dist/APMultitool_Setup_*.dmg`. `packaging/macos/build_app.sh` calls it after `dist/APMultitool_Setup_v1.0.1.dmg` is finished, including after notarization when that step runs.
+
 Windows, from the repository root. Build the workstation first so the copy step can see `apps\desktop-slint\target\release\ap-desktop-slint.exe`:
 
 ```powershell
@@ -148,4 +150,10 @@ macOS disk image:
 cd dist
 shasum -a 256 -c APMultitool_Setup_v1.0.1.dmg.sha256
 ```
+
+## Listed prices
+
+Author: [Alan Woodyard](https://alanwoodyard.com). Copyright 2026 Alan Woodyard / Access Paralegal Software.
+
+The public list on https://software.accessparalegalservices.com is the v1.0.1 price list. A seat is $199 per seat per year. The prior listed seat price was $149 per seat per year. A Firm Pack is $1,199. The prior listed Firm Pack price was $499.
 

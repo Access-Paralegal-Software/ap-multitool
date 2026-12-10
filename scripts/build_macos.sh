@@ -63,4 +63,26 @@ if [ -f "dist/apmultitool" ]; then
 else
     echo "❌ CLI macOS Binary missing."
 fi
+
+echo "[5/5] Writing SHA-256 sidecars..."
+PY="python3"
+if [ -x ".venv/bin/python" ]; then
+    PY=".venv/bin/python"
+elif [ -x ".venv/Scripts/python.exe" ]; then
+    PY=".venv/Scripts/python.exe"
+fi
+SIDECAR_TARGETS=()
+if [ -f "dist/apmultitool" ]; then
+    SIDECAR_TARGETS+=("dist/apmultitool")
+fi
+shopt -s nullglob
+for dmg in dist/APMultitool_Setup_*.dmg; do
+    SIDECAR_TARGETS+=("$dmg")
+done
+shopt -u nullglob
+if [ ${#SIDECAR_TARGETS[@]} -eq 0 ]; then
+    echo "No macOS release file found for a .sha256 sidecar."
+else
+    "$PY" scripts/write_sha256_sidecar.py "${SIDECAR_TARGETS[@]}"
+fi
 echo "=========================================================="
