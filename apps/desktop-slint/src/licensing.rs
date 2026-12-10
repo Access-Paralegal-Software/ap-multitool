@@ -1,16 +1,15 @@
 //! Offline license checks for the desktop workstation.
 //!
 //! Entitlement payloads are JSON bytes signed with Ed25519.
-//! Verification uses the compiled public key and does not open a socket.
+//! Raw signature checks call bosun-core.
+//! Trial, founder, and commercial seat rules stay in this crate with the compiled desk key.
 //! Author: Alan Woodyard.
 
 use std::fs;
 use std::path::PathBuf;
 
 use chrono::{NaiveDate, Utc};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 const LOCAL_PEPPER: &str = "APM_OFFLINE_SECRET_SALT_2026";
 const ED25519_PUBLIC_KEY: [u8; 32] = [
@@ -82,9 +81,9 @@ impl LicenseManager {
 
     pub fn compute_signature(key: &str, cached_at: &str) -> String {
         let payload = format!("{}::{}::{}", key, cached_at, LOCAL_PEPPER);
-        let mut hasher = Sha256::new();
-        hasher.update(payload.as_bytes());
-        format!("{:x}", hasher.finalize())
+        bosun_core::hash_bytes(payload.as_bytes())
+            .expect("SHA-256 of the license cache payload")
+            .hex
     }
 
     pub fn verify_offline(&self) -> (bool, String) {
@@ -137,7 +136,8 @@ impl LicenseManager {
                 return Err(err);
             }
         };
-        if let Err(err) = confirm_saved_bytes(digest.byte_count, written, &digest.sha256_hex, &written_sha)
+        if let Err(err) =
+            confirm_saved_bytes(digest.byte_count, written, &digest.sha256_hex, &written_sha)
         {
             let _ = fs::remove_file(&self.cache_path);
             return Err(err);
@@ -269,14 +269,22 @@ pub(crate) fn verify_entitlement_payload_with_key(
 /// Offline Ed25519 verify. A signature of any length other than 64 bytes fails.
 ///
 /// Callers pass the message, the signature, and the public key.
+/// The raw check runs in bosun-core. This function does not sign.
 pub fn verify_ed25519_with_key(message: &[u8], signature: &[u8], public_key: &[u8; 32]) -> bool {
-    let Ok(signature) = Signature::from_slice(signature) else {
+    let Ok(key) = bosun_core::PublicKey::from_hex(&hex_encode(public_key)) else {
         return false;
     };
-    let Ok(public_key) = VerifyingKey::from_bytes(public_key) else {
-        return false;
-    };
-    public_key.verify(message, &signature).is_ok()
+    key.verify(message, signature).is_ok()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn parse_entitlement_claims(payload: &[u8]) -> Result<OfflineKeyClaims, String> {
