@@ -332,6 +332,28 @@ def handle_bates(args):
     _run(job, args)
 
 
+def _bates_uses_production_desk(args) -> bool:
+    return any(
+        getattr(args, name, None)
+        for name in ("key", "output_file", "start", "suffix", "pages", "source", "manifest")
+    )
+
+
+def handle_production_desk(args):
+    from ap_core.production_desk import DeskError, run_namespace
+
+    try:
+        code = run_namespace(args)
+    except DeskError as exc:
+        print(exc.report(), file=sys.stderr)
+        sys.exit(ExitCode.FAILED)
+    sys.exit(code)
+
+
+def handle_bates_desk(args):
+    handle_production_desk(args)
+
+
 def handle_support_bundle(args):
     try:
         from core.support import create_support_bundle
@@ -360,6 +382,8 @@ Examples:
   apmultitool merge -i folder/ -o out/ --output-name exhibit_pack.pdf
   apmultitool --json --silent email-to-pdf -i mail.eml -o out/
   apmultitool bates -i document.pdf --prefix CONF --start-number 1000 --padding 6
+  apmultitool scrub --key KEY --input in.pdf --output out.pdf --report scrub.json
+  apmultitool bates --key KEY --input in.pdf --output out.pdf --prefix PROD --start 1 --padding 6 --manifest index.json
 """,
     )
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -423,6 +447,36 @@ Examples:
                    help="Disable content shrinking for collision avoidance")
     p.add_argument("--dry-run", action="store_true",
                    help="Print Bates layout plan without writing output")
+    p.add_argument("--key", help="Offline Ed25519 production desk key")
+    p.add_argument("--output", dest="output_file", help="Stamped PDF path for the production desk")
+    p.add_argument("--start", type=int, help="Production desk Bates start number")
+    p.add_argument("--suffix", help="Production desk Bates suffix")
+    p.add_argument("--pages", help="Production desk page range FIRST-LAST")
+    p.add_argument("--source", help="Production desk source name")
+    p.add_argument("--manifest", help="Production desk JSON manifest path")
+
+    def _add_desk_io(parser, output_required=False):
+        parser.add_argument("--key", required=True, help="Offline Ed25519 production desk key")
+        parser.add_argument("-i", "--input", required=True, help="Source PDF")
+        if output_required:
+            parser.add_argument("--output", dest="output_file", required=True, help="Output PDF path")
+        parser.add_argument("--report", help="JSON report path")
+
+    p = sub.add_parser("scrub", help="Strip PDF metadata on this computer")
+    _add_desk_io(p, output_required=True)
+
+    p = sub.add_parser("preflight", help="Read a local PDF and write a preflight report")
+    _add_desk_io(p, output_required=False)
+
+    p = sub.add_parser("ocr", help="Write caller-supplied OCR text into a local PDF")
+    _add_desk_io(p, output_required=True)
+    p.add_argument("--text", action="append", help="Page text as PAGE:TEXT")
+
+    p = sub.add_parser("redact", help="Paint redaction boxes and write an Ed25519 certificate")
+    _add_desk_io(p, output_required=True)
+    p.add_argument("--cert", required=True, help="Certificate PDF path")
+    p.add_argument("--reason", required=True, help="Redaction reason")
+    p.add_argument("--box", action="append", help="Box as PAGE,X,Y,WIDTH,HEIGHT")
 
     # support-bundle
     p = sub.add_parser("support-bundle", help="Generate offline diagnostic support bundle")
@@ -431,14 +485,21 @@ Examples:
 
     args = parser.parse_args()
     configure_logging(args)
-    enforce_offline_license_gate(args)
+    desk_ops = {"scrub", "preflight", "ocr", "redact"}
+    bates_desk = args.operation == "bates" and _bates_uses_production_desk(args)
+    if args.operation not in desk_ops and not bates_desk:
+        enforce_offline_license_gate(args)
 
     dispatch = {
         "email-to-pdf": handle_email_to_pdf,
         "merge": handle_merge,
         "docx-to-pdf": handle_docx_to_pdf,
         "xlsx-to-pdf": handle_xlsx_to_pdf,
-        "bates": handle_bates,
+        "bates": handle_bates_desk if bates_desk else handle_bates,
+        "scrub": handle_production_desk,
+        "preflight": handle_production_desk,
+        "ocr": handle_production_desk,
+        "redact": handle_production_desk,
         "support-bundle": handle_support_bundle,
     }
     dispatch[args.operation](args)
