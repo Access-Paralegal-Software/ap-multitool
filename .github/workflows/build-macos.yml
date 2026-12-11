@@ -111,7 +111,7 @@ jobs:
           dmg_key = f"ap-multitool/macos/{dmg_basename}"
           s3.upload_file(
               dmg,
-              "aps-downloads",
+              "ap-multitool-bucket",
               dmg_key,
               ExtraArgs={"ContentType": "application/octet-stream"},
           )
@@ -132,7 +132,7 @@ jobs:
           sha_key = f"ap-multitool/macos/{dmg_basename}.sha256"
           s3.upload_file(
               sha_path,
-              "aps-downloads",
+              "ap-multitool-bucket",
               sha_key,
               ExtraArgs={"ContentType": "text/plain; charset=utf-8"},
           )

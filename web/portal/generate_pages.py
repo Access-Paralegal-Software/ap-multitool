@@ -127,16 +127,16 @@ def get_template(state, court, spec, key, data):
 
         <!-- DOWNLOAD OPTIONS BAR -->
         <div class="dls">
-            <a href="https://download.accessparalegalservices.com/ap-multitool/windows/APMultitool-windows-beta.exe" class="dl-card" style="border: 2px solid var(--accent); background: rgba(40, 143, 79, 0.01);">
+            <a href="https://download.accessparalegalservices.com/ap-multitool/windows/ap-multitool-v1.0.1-windows-x64.exe" class="dl-card" style="border: 2px solid var(--accent); background: rgba(40, 143, 79, 0.01);">
                 <span class="ico">🪟</span>
-                <h4>Windows Setup</h4>
-                <span style="color:#6B7280; font-size:0.85rem;">v1.0.0-beta1 (.exe) <span style="display:inline-block; background:#F3F4F6; border:1px solid #E5E7EB; border-radius:4px; padding:1px 4px; font-size:0.65rem; color:#4B5563; font-weight:bold;">BETA</span></span>
+                <h4>Windows exe</h4>
+                <span style="color:#6B7280; font-size:0.85rem;">ap-multitool-v1.0.1-windows-x64.exe</span>
             </a>
-            <div class="dl-card" style="opacity:0.5; cursor:not-allowed; border-color:#E5E7EB;">
+            <a href="https://download.accessparalegalservices.com/ap-multitool/macos/APMultitool_Setup_v1.0.1.dmg" class="dl-card">
                 <span class="ico">🍏</span>
-                <h4>macOS App</h4>
-                <span style="color:#6B7280; font-size:0.85rem;">Not Available</span>
-            </div>
+                <h4>macOS disk image</h4>
+                <span style="color:#6B7280; font-size:0.85rem;">APMultitool_Setup_v1.0.1.dmg</span>
+            </a>
             <div class="dl-card" style="opacity:0.5; cursor:not-allowed; border-color:#E5E7EB;">
                 <span class="ico">🐧</span>
                 <h4>Linux Package</h4>
@@ -156,8 +156,8 @@ def get_template(state, court, spec, key, data):
         </div>
 
         <div class="footer">
-            <p>Copyright &copy; 2026 Access Paralegal Services. All rights reserved.</p>
-            <p>All operations occur locally on your workstation hardware. Zero third-party servers utilized.</p>
+            <p>Copyright 2026 Alan Woodyard. All rights reserved.</p>
+            <p>Document compilation runs on this computer. Author: Alan Woodyard.</p>
         </div>
     </div>
 </body>
