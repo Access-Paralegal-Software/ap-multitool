@@ -71,3 +71,18 @@ def test_release_notes_list_seat_and_firm_pack_prices():
         assert "checkout-links.js" in page
         assert "\u2014" not in page
         assert "Alan Woodyard" in page
+
+
+def test_checkout_links_publish_live_stripe_urls():
+    seat = "https://buy.stripe.com/8x2eVfehu4Ql0Mn6PpejK00"
+    firm_pack = "https://buy.stripe.com/dRm6oJa1e3Mh52DddNejK01"
+    paths = (
+        ROOT / "web" / "portal" / "checkout-links.js",
+        ROOT / "docs" / "checkout-links.js",
+    )
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        assert seat in text
+        assert firm_pack in text
+        assert 'author: "Alan Woodyard"' in text
+        assert "\u2014" not in text

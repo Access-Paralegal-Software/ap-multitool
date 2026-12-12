@@ -1,6 +1,6 @@
 /* Checkout constants for the v1.0.1 price list.
    Seat is 199 USD per seat per year. Firm Pack is 1199 USD.
-   url stays empty until a live Polar or Stripe checkout URL is confirmed.
+   Seat and Firm Pack use live Stripe Payment Links.
    Do not store a test checkout URL in this file.
    Author: Alan Woodyard.
 */
@@ -18,11 +18,11 @@
     seat: {
       amountUsd: 199,
       period: "year",
-      url: ""
+      url: "https://buy.stripe.com/8x2eVfehu4Ql0Mn6PpejK00"
     },
     firmPack: {
       amountUsd: 1199,
-      url: ""
+      url: "https://buy.stripe.com/dRm6oJa1e3Mh52DddNejK01"
     }
   };
 
