@@ -8,6 +8,7 @@ Author: Alan Woodyard.
 
 from __future__ import annotations
 
+import binascii
 import csv
 import hashlib
 import json
@@ -24,6 +25,13 @@ PUBLIC_KEY = bytes(
         216, 56, 131, 141, 97, 67, 201, 173, 168, 24, 177, 47, 170, 136, 133, 220,
     ]
 )
+WORKER_PUBLIC_KEY = bytes(
+    [
+        215, 90, 152, 1, 130, 177, 10, 183, 213, 75, 254, 211, 201, 100, 7, 58,
+        14, 225, 114, 243, 218, 166, 35, 37, 175, 2, 26, 104, 247, 7, 81, 26,
+    ]
+)
+_BASE32_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
 ATTESTATION_SEED = b"AP-DESK-ATTEST-v1.0.1-WOODYARD!!"
 MODULE_IDS = {
     "metadata_scrubber",
@@ -147,6 +155,8 @@ def require_module(license_key: str, module_id: str) -> dict:
 
 
 def validate_offline_key(license_key: str) -> dict:
+    if _is_worker_token(license_key):
+        return _validate_worker_token(license_key)
     compact = "".join(
         ch.upper() for ch in license_key if not ch.isspace() and ch != "-"
     )
@@ -163,6 +173,41 @@ def validate_offline_key(license_key: str) -> dict:
     signature = decoded[dot + 1 :]
     _verify_signature(payload, signature, PUBLIC_KEY, "License key is not valid.")
     return _parse_claims(payload)
+
+
+def _is_worker_token(value: str) -> bool:
+    for ch in value:
+        if ch.isspace() or ch == "-":
+            continue
+        if ch.upper() not in _BASE32_CHARS:
+            return True
+    return False
+
+
+def _validate_worker_token(license_key: str) -> dict:
+    import base64
+
+    compact = "".join(ch for ch in license_key if not ch.isspace())
+    try:
+        decoded = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError):
+        raise DeskError("Entitlement", "License key is not valid.") from None
+    if len(decoded) <= 64:
+        raise DeskError("Entitlement", "License key is not valid.")
+    payload = decoded[:-64]
+    signature = decoded[-64:]
+    invalid = "License key is not valid."
+    verified = False
+    for public in (PUBLIC_KEY, WORKER_PUBLIC_KEY):
+        try:
+            _verify_signature(payload, signature, public, invalid)
+        except DeskError:
+            continue
+        verified = True
+        break
+    if not verified:
+        raise DeskError("Entitlement", invalid)
+    return _parse_worker_claims(payload)
 
 
 def _verify_signature(message: bytes, signature: bytes, public: bytes, invalid: str) -> None:
@@ -196,7 +241,64 @@ def _parse_claims(payload: bytes) -> dict:
         raise DeskError("Entitlement", "License key is not valid.") from None
     if datetime.now(timezone.utc).date() > expires_on:
         raise DeskError("Entitlement", "License key expired.")
-    return {"seat": seat, "type": parsed["type"], "exp": expires_on.isoformat()}
+    seats, edition = _resolve_seats(parsed.get("seats"), parsed.get("edition"))
+    return {
+        "seat": seat,
+        "type": parsed["type"],
+        "exp": expires_on.isoformat(),
+        "edition": edition,
+        "seats": seats,
+    }
+
+
+def _resolve_seats(raw, edition) -> tuple[int, str]:
+    if raw is None:
+        seats = 1
+    elif isinstance(raw, bool) or not isinstance(raw, int) or raw not in (1, 10):
+        raise DeskError("Entitlement", "License key is not valid.")
+    else:
+        seats = raw
+    resolved = "firm" if seats == 10 else "seat"
+    if edition is not None and edition != resolved:
+        raise DeskError("Entitlement", "License key is not valid.")
+    return seats, resolved
+
+
+def _parse_worker_claims(payload: bytes) -> dict:
+    try:
+        parsed = json.loads(payload.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        raise DeskError("Entitlement", "License key is not valid.") from None
+    if not isinstance(parsed, dict):
+        raise DeskError("Entitlement", "License key is not valid.")
+    if parsed.get("sku") != "ap-multitool" or parsed.get("product") != "ap-multitool":
+        raise DeskError("Entitlement", "License key is not valid.")
+    if parsed.get("tier") != "Commercial" or parsed.get("lifetime") is not True:
+        raise DeskError("Entitlement", "License key is not valid.")
+    license_id = parsed.get("license_id", "")
+    if not isinstance(license_id, str) or not _session_id_ok(license_id):
+        raise DeskError("Entitlement", "License key is not valid.")
+    edition = parsed.get("edition")
+    if edition not in {"seat", "firm"}:
+        raise DeskError("Entitlement", "License key is not valid.")
+    seats, resolved = _resolve_seats(parsed.get("seats", None), edition)
+    return {
+        "seat": "FIRM" if resolved == "firm" else "SEAT",
+        "type": "commercial",
+        "exp": None,
+        "edition": resolved,
+        "seats": seats,
+    }
+
+
+def _session_id_ok(value: str) -> bool:
+    prefix = "cs_test_" if value.startswith("cs_test_") else ""
+    if not prefix and value.startswith("cs_live_"):
+        prefix = "cs_live_"
+    if not prefix:
+        return False
+    body = value[len(prefix) :]
+    return bool(body) and body.isalnum() and body.isascii()
 
 
 DOCTOR_VERSION = "1.0.1"
@@ -206,9 +308,9 @@ _KEY_FILE_LIMIT = 4096
 def doctor_report(key_argument: str | None) -> dict:
     """Status fields for the doctor command.
 
-    A valid offline key is one seat. The signed payload has no Firm Pack
-    seat count, so this report does not invent one. The dict never includes
-    the key text, the signature, or the seat id.
+    A signed key with no seats claim is one seat. A Firm Pack key signed by
+    bosun-licensing-worker carries seats 10. The dict never includes the key
+    text, the signature, or the seat id.
     """
     report = {
         "version": DOCTOR_VERSION,
@@ -228,8 +330,8 @@ def doctor_report(key_argument: str | None) -> dict:
         return report
     report["license_valid"] = True
     report["tier"] = claims["type"]
-    report["edition"] = "seat"
-    report["seats"] = 1
+    report["edition"] = claims["edition"]
+    report["seats"] = claims["seats"]
     report["expires_at_iso"] = claims["exp"]
     return report
 
@@ -242,10 +344,11 @@ def _key_text_from_argument(value: str | None) -> str | None:
         return None
     try:
         path = Path(token)
-        if path.is_file():
-            return _key_text_from_file(path)
+        is_file = path.is_file()
     except OSError:
-        return None
+        is_file = False
+    if is_file:
+        return _key_text_from_file(path)
     if len(token) > _KEY_FILE_LIMIT:
         return None
     return token

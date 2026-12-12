@@ -13,6 +13,51 @@
     "polar.sh": true
   };
 
+  var STATS_WEBSITE_ID = "66a6e7bc-eae4-41df-939f-698d428a7330";
+  var STATS_PRIMARY = "/stats/script.js";
+  var STATS_FALLBACK = "https://analytics.alanwoodyard.com/script.js";
+
+  function installStatsFallback() {
+    if (document.querySelector("script[data-stats-fallback='1']")) {
+      return;
+    }
+    var fallback = document.createElement("script");
+    fallback.defer = true;
+    fallback.src = STATS_FALLBACK;
+    fallback.setAttribute("data-website-id", STATS_WEBSITE_ID);
+    fallback.setAttribute("data-stats-fallback", "1");
+    document.head.appendChild(fallback);
+  }
+
+  function bindStatsScript(script) {
+    if (!script || script.getAttribute("data-stats-bound") === "1") {
+      return;
+    }
+    script.setAttribute("data-stats-bound", "1");
+    script.addEventListener("error", installStatsFallback);
+  }
+
+  function watchStats() {
+    var nodes = document.getElementsByTagName("script");
+    var index;
+    for (index = 0; index < nodes.length; index += 1) {
+      if (nodes[index].getAttribute("src") === STATS_PRIMARY) {
+        bindStatsScript(nodes[index]);
+      }
+    }
+  }
+
+  window.addEventListener("error", function (event) {
+    var target = event.target;
+    if (!target || !target.getAttribute) {
+      return;
+    }
+    if (target.getAttribute("src") === STATS_PRIMARY) {
+      installStatsFallback();
+    }
+  }, true);
+  watchStats();
+
   var checkout = {
     author: "Alan Woodyard",
     seat: {
