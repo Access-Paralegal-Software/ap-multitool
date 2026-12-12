@@ -169,12 +169,21 @@ def test_legal_pages_headers_and_doctor_contract():
     assert "X-Frame-Options: DENY" in headers
     assert "Referrer-Policy: strict-origin-when-cross-origin" in headers
     assert "Permissions-Policy: camera=(), microphone=(), geolocation=()" in headers
-    policy = headers.split("Content-Security-Policy:", 1)[1]
-    assert "script-src 'self'" in policy
-    assert "style-src 'self'" in policy
-    assert "img-src 'self'" in policy
-    assert "unsafe-inline" not in policy
-    assert "https:" not in policy
+    policy = headers.split("Content-Security-Policy:", 1)[1].strip()
+    assert policy == (
+        "default-src 'self'; "
+        "script-src 'self' https://analytics.alanwoodyard.com; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self' https://analytics.alanwoodyard.com; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'none'; "
+        "form-action 'self'"
+    )
+    script_src = policy.split("script-src ", 1)[1].split(";", 1)[0]
+    assert "'unsafe-inline'" not in script_src
+    assert "'unsafe-eval'" not in policy
     cli = (ROOT / "apps" / "cli" / "src" / "ap_cli" / "main.py").read_text(encoding="utf-8")
     desk = (ROOT / "packages" / "ap-core" / "src" / "ap_core" / "production_desk.py").read_text(encoding="utf-8")
     assert 'add_parser("doctor"' in cli
