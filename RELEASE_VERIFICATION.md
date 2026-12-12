@@ -134,3 +134,18 @@ Push-Location .\apps\desktop-slint
 cargo test
 Pop-Location
 ```
+
+---
+
+## 4. v1.0.1 Custody Record
+
+Author: Alan Woodyard.
+
+This section records the verified v1.0.1 Windows exe and macOS disk image. The v1.0.0 table in section 1 stays the shipped HMAC custody record. v1.0.1 on this branch checks a 64-byte Ed25519 signature. It is not the shipped v1.0.0 release.
+
+| Artifact | Exact Size | SHA-256 | R2 object | Public download | GitHub Release |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `ap-multitool-v1.0.1-windows-x64.exe` | `16,472,064` bytes | `c904647ef2441170cd25583d3e35e071f385c460889d7faaca8359e76c3d8384` | `ap-multitool/windows/ap-multitool-v1.0.1-windows-x64.exe` in bucket `ap-multitool-bucket` | `https://download.accessparalegalservices.com/ap-multitool/windows/ap-multitool-v1.0.1-windows-x64.exe` | Not attached by the macOS or Linux release workflows |
+| `APMultitool_Setup_v1.0.1.dmg` | `62,373,616` bytes | `6b347577e26cc2b316faf03b374d53dc6cc5d6593db1c3f628b875b1bc249dcf` | `ap-multitool/macos/APMultitool_Setup_v1.0.1.dmg` in bucket `ap-multitool-bucket` | `https://download.accessparalegalservices.com/ap-multitool/macos/APMultitool_Setup_v1.0.1.dmg` | `https://github.com/Access-Paralegal-Software/ap-multitool/releases/download/v1.0.1/APMultitool_Setup_v1.0.1.dmg` |
+
+Sidecar objects use the same R2 key with a `.sha256` suffix. The public sidecar URLs are `https://download.accessparalegalservices.com/ap-multitool/windows/ap-multitool-v1.0.1-windows-x64.exe.sha256` and `https://download.accessparalegalservices.com/ap-multitool/macos/APMultitool_Setup_v1.0.1.dmg.sha256`. On a version tag, `.github/workflows/build-macos.yml` attaches the disk image and its sidecar to the GitHub Release.

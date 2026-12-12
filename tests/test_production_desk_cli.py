@@ -3,6 +3,7 @@
 Author: Alan Woodyard.
 """
 
+import base64
 import json
 import os
 import subprocess
@@ -220,6 +221,61 @@ def test_doctor_accepts_key_token_and_key_file(tmp_path):
         assert EVAL_KEY not in res.stderr
         assert claims["seat"] not in res.stdout
         assert claims["seat"] not in res.stderr
+
+
+def _worker_key(edition: str, seats: int | None) -> str:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    seed = bytes.fromhex(
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    )
+    license_id = "cs_test_FIRM" if edition == "firm" else "cs_test_SEAT"
+    payload = {
+        "edition": edition,
+        "license_id": license_id,
+        "lifetime": True,
+        "product": "ap-multitool",
+        "sku": "ap-multitool",
+        "tier": "Commercial",
+    }
+    if seats is not None:
+        payload["seats"] = seats
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    signature = Ed25519PrivateKey.from_private_bytes(seed).sign(raw)
+    return base64.b64encode(raw + signature).decode("ascii")
+
+
+def test_doctor_reports_firm_pack_and_default_seat():
+    firm = _worker_key("firm", 10)
+    seat = _worker_key("seat", None)
+    previous = _force_local_desk()
+    try:
+        firm_res = run_cli(["doctor", "--key", firm])
+        seat_res = run_cli(["doctor", "--key", seat])
+    finally:
+        _restore_desk(previous)
+    firm_body = _doctor_body(firm_res)
+    seat_body = _doctor_body(seat_res)
+    assert firm_body["edition"] == "firm"
+    assert firm_body["seats"] == 10
+    assert firm_body["license_valid"] is True
+    assert firm_body["tier"] == "commercial"
+    assert firm_body["expires_at_iso"] is None
+    assert seat_body["edition"] == "seat"
+    assert seat_body["seats"] == 1
+    assert seat_body["license_valid"] is True
+    assert firm not in firm_res.stdout
+    assert seat not in seat_res.stdout
+
+
+def test_long_key_text_survives_a_path_lookup_error(monkeypatch):
+    from ap_core import production_desk as desk
+
+    def too_long(self):
+        raise OSError(36, "File name too long")
+
+    monkeypatch.setattr(desk.Path, "is_file", too_long)
+    assert desk._key_text_from_argument(EVAL_KEY) == EVAL_KEY
 
 
 def test_doctor_rejects_bad_key_without_echo(tmp_path):

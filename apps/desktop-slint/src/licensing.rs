@@ -16,6 +16,11 @@ const ED25519_PUBLIC_KEY: [u8; 32] = [
     137, 56, 131, 15, 48, 55, 233, 162, 240, 71, 214, 181, 73, 48, 237, 252, 216, 56, 131, 141, 97,
     67, 201, 173, 168, 24, 177, 47, 170, 136, 133, 220,
 ];
+/// Published verification key from bosun-licensing-worker.
+const WORKER_ED25519_PUBLIC_KEY: [u8; 32] = [
+    215, 90, 152, 1, 130, 177, 10, 183, 213, 75, 254, 211, 201, 100, 7, 58, 14, 225, 114, 243, 218,
+    166, 35, 37, 175, 2, 26, 104, 247, 7, 81, 26,
+];
 const FOUNDER_PASS_URL: &str = "https://buy.stripe.com/eVqfZj0mc0Owb0Ch178Vi00";
 
 pub const MODULE_METADATA_SCRUBBER: &str = "metadata_scrubber";
@@ -42,6 +47,7 @@ pub struct OfflineKeyClaims {
     pub seat: String,
     pub key_type: String,
     pub expires_on: NaiveDate,
+    pub seats: u32,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +57,22 @@ struct KeyPayload {
     key_type: String,
     seat: String,
     exp: String,
+    #[serde(default)]
+    seats: Option<i64>,
+    #[serde(default)]
+    edition: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WorkerPayload {
+    sku: String,
+    product: String,
+    tier: String,
+    edition: String,
+    lifetime: bool,
+    license_id: String,
+    #[serde(default)]
+    seats: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +151,10 @@ impl LicenseManager {
         let written_sha = crate::pdf_engine::sha256_hex(json.as_bytes());
         fs::write(&self.cache_path, &json)
             .map_err(|e| format!("Could not save the license file: {e}"))?;
+        if let Err(err) = restrict_cache_permissions(&self.cache_path) {
+            let _ = fs::remove_file(&self.cache_path);
+            return Err(err);
+        }
         let digest = match crate::pdf_engine::hash_file_sha256(&self.cache_path) {
             Ok(digest) => digest,
             Err(err) => {
@@ -151,6 +177,9 @@ impl LicenseManager {
 }
 
 pub fn validate_offline_key(key: &str) -> Result<OfflineKeyClaims, String> {
+    if token_uses_worker_alphabet(key) {
+        return validate_worker_token(key);
+    }
     let compact = normalize_key_text(key);
     if compact.len() < 16 {
         return Err("License key is not valid.".to_string());
@@ -175,6 +204,20 @@ pub fn authorize_production_desk(key: &str) -> Result<ProductionDeskEntitlement,
             .map(|module_id| (*module_id).to_string())
             .collect(),
     })
+}
+
+fn restrict_cache_permissions(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("Could not save the license file: {err}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 fn confirm_saved_byte_count(hashed_count: u64, written: u64) -> Result<(), String> {
@@ -305,12 +348,153 @@ fn parse_entitlement_claims(payload: &[u8]) -> Result<OfflineKeyClaims, String> 
     if Utc::now().date_naive() > expires_on {
         return Err("License key expired.".to_string());
     }
+    let (seats, _) = resolve_seats(parsed.seats, parsed.edition.as_deref())?;
 
     Ok(OfflineKeyClaims {
         seat: parsed.seat,
         key_type: parsed.key_type,
         expires_on,
+        seats,
     })
+}
+
+fn resolve_seats(raw: Option<i64>, edition: Option<&str>) -> Result<(u32, &'static str), String> {
+    let seats = match raw {
+        None => 1,
+        Some(1) => 1,
+        Some(10) => 10,
+        Some(_) => return Err("License key is not valid.".to_string()),
+    };
+    let resolved = if seats == 10 { "firm" } else { "seat" };
+    if let Some(label) = edition {
+        if label != resolved {
+            return Err("License key is not valid.".to_string());
+        }
+    }
+    Ok((seats, resolved))
+}
+
+fn token_uses_worker_alphabet(key: &str) -> bool {
+    key.chars()
+        .any(|ch| !ch.is_whitespace() && ch != '-' && !is_base32_char(ch))
+}
+
+fn is_base32_char(ch: char) -> bool {
+    let upper = ch.to_ascii_uppercase();
+    matches!(upper, 'A'..='Z' | '2'..='7')
+}
+
+fn validate_worker_token(key: &str) -> Result<OfflineKeyClaims, String> {
+    let compact: String = key.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let decoded = decode_base64(&compact).map_err(|_| "License key is not valid.".to_string())?;
+    if decoded.len() <= 64 {
+        return Err("License key is not valid.".to_string());
+    }
+    let split = decoded.len() - 64;
+    let (payload, signature) = decoded.split_at(split);
+    if !worker_signature_ok(payload, signature) {
+        return Err("License key is not valid.".to_string());
+    }
+    parse_worker_claims(payload)
+}
+
+fn worker_signature_ok(message: &[u8], signature: &[u8]) -> bool {
+    verify_ed25519_with_key(message, signature, &ED25519_PUBLIC_KEY)
+        || verify_ed25519_with_key(message, signature, &WORKER_ED25519_PUBLIC_KEY)
+}
+
+fn parse_worker_claims(payload: &[u8]) -> Result<OfflineKeyClaims, String> {
+    let parsed: WorkerPayload =
+        serde_json::from_slice(payload).map_err(|_| "License key is not valid.".to_string())?;
+    if parsed.sku != "ap-multitool" || parsed.product != "ap-multitool" {
+        return Err("License key is not valid.".to_string());
+    }
+    if parsed.tier != "Commercial" || !parsed.lifetime || !session_id_ok(&parsed.license_id) {
+        return Err("License key is not valid.".to_string());
+    }
+    let (seats, edition) = resolve_seats(parsed.seats, Some(parsed.edition.as_str()))?;
+    let expires_on = NaiveDate::from_ymd_opt(9999, 12, 31).expect("lifetime date");
+    Ok(OfflineKeyClaims {
+        seat: if edition == "firm" {
+            "FIRM".to_string()
+        } else {
+            "SEAT".to_string()
+        },
+        key_type: "commercial".to_string(),
+        expires_on,
+        seats,
+    })
+}
+
+fn session_id_ok(value: &str) -> bool {
+    let body = value
+        .strip_prefix("cs_test_")
+        .or_else(|| value.strip_prefix("cs_live_"));
+    match body {
+        Some(rest) if !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_alphanumeric()) => true,
+        _ => false,
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
+    let mut raw = String::new();
+    for ch in input.chars() {
+        if !ch.is_whitespace() {
+            raw.push(ch);
+        }
+    }
+    let remainder = raw.len() % 4;
+    if raw.is_empty() || remainder == 1 {
+        return Err(());
+    }
+    if remainder != 0 {
+        raw.push_str(&"=".repeat(4 - remainder));
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut index = 0;
+    while index < bytes.len() {
+        let chunk = &bytes[index..index + 4];
+        index += 4;
+        let mut values = [0u8; 4];
+        let mut pad = 0u8;
+        for (slot, ch) in chunk.iter().enumerate() {
+            if *ch == b'=' {
+                if slot < 2 {
+                    return Err(());
+                }
+                pad += 1;
+                values[slot] = 0;
+            } else if pad != 0 {
+                return Err(());
+            } else {
+                values[slot] = base64_value(*ch).ok_or(())?;
+            }
+        }
+        let triple = (u32::from(values[0]) << 18)
+            | (u32::from(values[1]) << 12)
+            | (u32::from(values[2]) << 6)
+            | u32::from(values[3]);
+        out.push(((triple >> 16) & 0xff) as u8);
+        if pad < 2 {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if pad < 1 {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn base64_value(ch: u8) -> Option<u8> {
+    match ch {
+        b'A'..=b'Z' => Some(ch - b'A'),
+        b'a'..=b'z' => Some(ch - b'a' + 26),
+        b'0'..=b'9' => Some(ch - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
 }
 
 fn decode_base32(input: &str) -> Result<Vec<u8>, ()> {
@@ -402,6 +586,12 @@ mod tests {
         let (active, text) = mgr.verify_offline();
         assert!(active);
         assert_eq!(text, "Evaluation license active.");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let mut cache: LicenseCache =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -601,6 +791,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn optional_seats_default_to_one_and_honor_firm_pack_ten() {
+        let (message, signature, public_key) = signed_claims("commercial", "2027-11-01");
+        let claims = verify_entitlement_payload_with_key(&message, &signature, &public_key)
+            .expect("one seat");
+        assert_eq!(claims.seats, 1);
+
+        let (firm_message, firm_signature, firm_key) = signed_firm_claims();
+        let firm = verify_entitlement_payload_with_key(&firm_message, &firm_signature, &firm_key)
+            .expect("firm pack");
+        assert_eq!(firm.seats, 10);
+        assert_eq!(firm.key_type, "commercial");
+    }
+
+    #[test]
+    fn worker_firm_pack_reports_ten_seats() {
+        let firm = validate_offline_key(&worker_token("firm", Some(10))).expect("worker firm");
+        assert_eq!(firm.seats, 10);
+        assert_eq!(firm.key_type, "commercial");
+        assert_eq!(firm.seat, "FIRM");
+
+        let seat = validate_offline_key(&worker_token("seat", None)).expect("worker seat");
+        assert_eq!(seat.seats, 1);
+        assert_eq!(seat.seat, "SEAT");
+    }
+
     fn signed_trial_payload() -> (Vec<u8>, [u8; 64], [u8; 32]) {
         signed_claims("trial", "2027-11-01")
     }
@@ -616,6 +832,76 @@ mod tests {
         let signature = signing.sign(&message).to_bytes();
         let public_key = signing.verifying_key().to_bytes();
         (message, signature, public_key)
+    }
+
+    fn signed_firm_claims() -> (Vec<u8>, [u8; 64], [u8; 32]) {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let signing = SigningKey::from_bytes(&[0x11; 32]);
+        let message = r#"{"edition":"firm","exp":"2027-11-01","iat":"2026-12-01","seat":"ALPHA-01","seats":10,"type":"commercial","v":1}"#
+            .to_string()
+            .into_bytes();
+        let signature = signing.sign(&message).to_bytes();
+        let public_key = signing.verifying_key().to_bytes();
+        (message, signature, public_key)
+    }
+
+    fn worker_token(edition: &str, seats: Option<u32>) -> String {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let seed = [
+            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
+            0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03,
+            0x1c, 0xae, 0x7f, 0x60,
+        ];
+        let signing = SigningKey::from_bytes(&seed);
+        let seats_field = match seats {
+            Some(count) => format!(r#","seats":{count}"#),
+            None => String::new(),
+        };
+        let license_id = if edition == "firm" {
+            "cs_test_FIRM"
+        } else {
+            "cs_test_SEAT"
+        };
+        let message = format!(
+            r#"{{"edition":"{edition}","license_id":"{license_id}","lifetime":true,"product":"ap-multitool","sku":"ap-multitool","tier":"Commercial"{seats_field}}}"#
+        );
+        let mut payload = message.into_bytes();
+        let signature = signing.sign(&payload);
+        payload.extend_from_slice(&signature.to_bytes());
+        encode_base64(&payload)
+    }
+
+    fn encode_base64(bytes: &[u8]) -> String {
+        const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        let mut index = 0;
+        while index + 3 <= bytes.len() {
+            let triple = (u32::from(bytes[index]) << 16)
+                | (u32::from(bytes[index + 1]) << 8)
+                | u32::from(bytes[index + 2]);
+            index += 3;
+            out.push(CHARS[((triple >> 18) & 63) as usize] as char);
+            out.push(CHARS[((triple >> 12) & 63) as usize] as char);
+            out.push(CHARS[((triple >> 6) & 63) as usize] as char);
+            out.push(CHARS[(triple & 63) as usize] as char);
+        }
+        let rest = bytes.len() - index;
+        if rest == 1 {
+            let value = u32::from(bytes[index]) << 16;
+            out.push(CHARS[((value >> 18) & 63) as usize] as char);
+            out.push(CHARS[((value >> 12) & 63) as usize] as char);
+            out.push('=');
+            out.push('=');
+        } else if rest == 2 {
+            let value = (u32::from(bytes[index]) << 16) | (u32::from(bytes[index + 1]) << 8);
+            out.push(CHARS[((value >> 18) & 63) as usize] as char);
+            out.push(CHARS[((value >> 12) & 63) as usize] as char);
+            out.push(CHARS[((value >> 6) & 63) as usize] as char);
+            out.push('=');
+        }
+        out
     }
 
     fn fixture_parts(key: &str) -> (Vec<u8>, Vec<u8>) {
