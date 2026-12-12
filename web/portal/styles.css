@@ -609,3 +609,30 @@ footer {
     margin: 2rem 0;
 }
 
+.legal-page {
+    padding-top: 4rem;
+    padding-bottom: 6rem;
+}
+
+.purchase-disclosure {
+    margin-top: 0.75rem;
+    font-size: 0.85rem;
+    color: #4B5563;
+    text-align: center;
+    line-height: 1.5;
+}
+
+.purchase-disclosure a,
+.legal-links a {
+    color: var(--primary);
+    font-weight: 600;
+}
+
+.legal-links {
+    margin-top: 0.75rem;
+}
+
+.legal-links a {
+    margin: 0 0.5rem;
+}
+
