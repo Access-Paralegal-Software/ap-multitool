@@ -107,13 +107,13 @@ Linux (`.github/workflows/build-linux.yml`, non-tag fallback `1.0.1`, empty chan
 
 - `dist/APMultitool-linux-x64-v1.0.1.tar.gz`
 - `dist/APMultitool-linux-x64-v1.0.1.tar.gz.sha256`
-- R2 keys `ap-multitool/linux/<basename>` and `ap-multitool/linux/<basename>.sha256` in bucket `aps-downloads`
+- R2 keys `ap-multitool/linux/<basename>` and `ap-multitool/linux/<basename>.sha256` in bucket `ap-multitool-bucket`
 
 macOS (`.github/workflows/build-macos.yml` and `packaging/macos/build_app.sh`, non-tag fallback `1.0.1`, empty channel):
 
 - `dist/APMultitool_Setup_v1.0.1.dmg`
 - `dist/APMultitool_Setup_v1.0.1.dmg.sha256`
-- R2 keys `ap-multitool/macos/<basename>` and `ap-multitool/macos/<basename>.sha256` in bucket `aps-downloads`
+- R2 keys `ap-multitool/macos/<basename>` and `ap-multitool/macos/<basename>.sha256` in bucket `ap-multitool-bucket`
 
 R2 upload runs only when `R2_ACCESS_KEY_ID` is present in CI. Access keys, secret keys, and the endpoint stay in GitHub Actions secrets. Do not write them into the tree.
 

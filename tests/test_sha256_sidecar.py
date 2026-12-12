@@ -62,3 +62,27 @@ def test_release_notes_list_seat_and_firm_pack_prices():
         assert "per seat per year" in page
         assert "Firm Pack" in page
         assert "$30" not in page
+        assert "ap-multitool-v1.0.1-windows-x64.exe" in page
+        assert "APMultitool_Setup_v1.0.1.dmg" in page
+        assert "ap-multitool-v1.0.1-windows-x64.exe.sha256" in page
+        assert "APMultitool_Setup_v1.0.1.dmg.sha256" in page
+        assert "APMultitool-windows-beta.exe" not in page
+        assert "mailto:info@accessparalegalservices.com?subject=AP%20Multitool" not in page
+        assert "checkout-links.js" in page
+        assert "\u2014" not in page
+        assert "Alan Woodyard" in page
+
+
+def test_checkout_links_publish_live_stripe_urls():
+    seat = "https://buy.stripe.com/8x2eVfehu4Ql0Mn6PpejK00"
+    firm_pack = "https://buy.stripe.com/dRm6oJa1e3Mh52DddNejK01"
+    paths = (
+        ROOT / "web" / "portal" / "checkout-links.js",
+        ROOT / "docs" / "checkout-links.js",
+    )
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        assert seat in text
+        assert firm_pack in text
+        assert 'author: "Alan Woodyard"' in text
+        assert "\u2014" not in text

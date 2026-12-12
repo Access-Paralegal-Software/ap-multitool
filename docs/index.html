@@ -109,8 +109,8 @@
                         <li>Offline Ed25519 license check on this computer</li>
                         <li>One named seat for one year</li>
                     </ul>
-                    <a href="mailto:info@accessparalegalservices.com?subject=AP%20Multitool%20seat%20license" class="btn btn-primary" id="btn-seat-purchase" style="width: 100%; justify-content: center; padding: 1.15rem; font-size: 1.1rem; border-radius: 12px;">
-                        Request a seat license
+                    <a class="btn btn-primary" id="btn-seat-purchase" aria-disabled="true" style="width: 100%; justify-content: center; padding: 1.15rem; font-size: 1.1rem; border-radius: 12px;">
+                        Seat checkout is not published
                     </a>
                 </div>
                 <div class="pricing-card">
@@ -126,8 +126,8 @@
                         <li>Firm Pack listed at this price</li>
                         <li>Offline license check with no document upload</li>
                     </ul>
-                    <a href="mailto:info@accessparalegalservices.com?subject=AP%20Multitool%20Firm%20Pack" class="btn btn-primary" id="btn-firm-pack" style="width: 100%; justify-content: center; padding: 1.15rem; font-size: 1.1rem; border-radius: 12px;">
-                        Request a Firm Pack
+                    <a class="btn btn-primary" id="btn-firm-pack" aria-disabled="true" style="width: 100%; justify-content: center; padding: 1.15rem; font-size: 1.1rem; border-radius: 12px;">
+                        Firm Pack checkout is not published
                     </a>
                 </div>
             </div>
@@ -140,42 +140,43 @@
         <div class="container">
             <div class="section-title">
                 <h2>Get Access Paralegal Multitool</h2>
-                <p style="color: #6B7280; margin-top: 0.5rem;">Installer files in this folder. Check the SHA-256 values below before you run a file.</p>
+                <p style="color: #6B7280; margin-top: 0.5rem;">v1.0.1 Windows exe and macOS disk image. Check the SHA-256 sidecar before you run a file.</p>
             </div>
 
             <div class="download-grid">
                 <!-- Windows -->
-                <a href="Access_Paralegal_Merge_Setup_v1.8.1.exe" class="dl-card" id="dl-windows">
+                <a href="https://download.accessparalegalservices.com/ap-multitool/windows/ap-multitool-v1.0.1-windows-x64.exe" class="dl-card" id="dl-windows" style="border: 2px solid var(--primary);">
                     <span class="icon">🪟</span>
-                    <h4>Windows Installer</h4>
+                    <h4>Windows exe</h4>
                     <p style="font-size:0.85rem; margin-bottom:1rem; color:#6B7280;">Windows 10 and 11, 64-bit</p>
-                    <span class="file-info">Access_Paralegal_Merge_Setup_v1.8.1.exe, about 43 MB</span>
+                    <span class="file-info">ap-multitool-v1.0.1-windows-x64.exe, 16,472,064 bytes</span>
                 </a>
 
                 <!-- macOS -->
-                <a href="Access_Paralegal_Mac_Installer.dmg" class="dl-card" id="dl-mac">
+                <a href="https://download.accessparalegalservices.com/ap-multitool/macos/APMultitool_Setup_v1.0.1.dmg" class="dl-card" id="dl-mac">
                     <span class="icon">🍏</span>
-                    <h4>macOS Disk Image</h4>
+                    <h4>macOS disk image</h4>
                     <p style="font-size:0.85rem; margin-bottom:1rem; color:#6B7280;">Apple Silicon and Intel</p>
-                    <span class="file-info">Access_Paralegal_Mac_Installer.dmg</span>
+                    <span class="file-info">APMultitool_Setup_v1.0.1.dmg</span>
                 </a>
 
                 <!-- Linux -->
-                <a href="Access_Paralegal_Linux_Installer.deb" class="dl-card" id="dl-linux">
+                <div class="dl-card" id="dl-linux" style="opacity: 0.5; cursor: not-allowed; border-color: #E5E7EB;">
                     <span class="icon">🐧</span>
-                    <h4>Linux Debian Package</h4>
-                    <p style="font-size:0.85rem; margin-bottom:1rem; color:#6B7280;">Ubuntu and Debian, 64-bit</p>
-                    <span class="file-info">Access_Paralegal_Linux_Installer.deb</span>
-                </a>
+                    <h4>Linux package</h4>
+                    <p style="font-size:0.85rem; margin-bottom:1rem; color:#6B7280;">Not linked on this page</p>
+                    <span class="file-info">Use the Windows exe or the macOS disk image</span>
+                </div>
             </div>
 
             <div style="margin-top: 3rem; text-align: center;">
                 <details style="background: white; border: 1px solid #E5E7EB; padding: 1rem; border-radius: 8px; display: inline-block; text-align: left; max-width: 600px;">
                     <summary style="cursor: pointer; font-weight: bold; color: #374151; outline: none;">Verify installer integrity, SHA-256</summary>
                     <div style="margin-top: 1rem; font-family: monospace; font-size: 0.75rem; color: #4B5563; word-break: break-all;">
-                        <strong>Windows setup file Access_Paralegal_Merge_Setup_v1.8.1.exe:</strong> 4eb5b720c9b4f8663e627ae9b59dca513ae58cbbfa5a922da5d63b66a936bab5<br><br>
-                        <strong>macOS disk image Access_Paralegal_Mac_Installer.dmg:</strong> a1574b2e4038bf18de66e91c2c8515e5ea72bc7ff394bbcfdc6efba21cc849b2<br><br>
-                        <strong>Linux package Access_Paralegal_Linux_Installer.deb:</strong> 7fdcc84e127d6cc75c1a447d2e8882511fca776bdcd12c46e71f82a7c6f8ef81
+                        <strong>ap-multitool-v1.0.1-windows-x64.exe:</strong> c904647ef2441170cd25583d3e35e071f385c460889d7faaca8359e76c3d8384<br>
+                        <a href="https://download.accessparalegalservices.com/ap-multitool/windows/ap-multitool-v1.0.1-windows-x64.exe.sha256">ap-multitool-v1.0.1-windows-x64.exe.sha256</a><br><br>
+                        <strong>APMultitool_Setup_v1.0.1.dmg:</strong> use the sidecar file for the digest.<br>
+                        <a href="https://download.accessparalegalservices.com/ap-multitool/macos/APMultitool_Setup_v1.0.1.dmg.sha256">APMultitool_Setup_v1.0.1.dmg.sha256</a>
                     </div>
                 </details>
             </div>
@@ -190,5 +191,6 @@
         </div>
     </footer>
 
+    <script src="checkout-links.js"></script>
 </body>
 </html>
