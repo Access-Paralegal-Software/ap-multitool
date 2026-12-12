@@ -350,6 +350,14 @@ def handle_production_desk(args):
     sys.exit(code)
 
 
+def handle_doctor(args):
+    from ap_core.production_desk import doctor_report
+
+    report = doctor_report(getattr(args, "key", None))
+    print(json.dumps(report, indent=2, sort_keys=True))
+    sys.exit(ExitCode.COMPLETE)
+
+
 def handle_bates_desk(args):
     handle_production_desk(args)
 
@@ -384,6 +392,7 @@ Examples:
   apmultitool bates -i document.pdf --prefix CONF --start-number 1000 --padding 6
   apmultitool scrub --key KEY --input in.pdf --output out.pdf --report scrub.json
   apmultitool bates --key KEY --input in.pdf --output out.pdf --prefix PROD --start 1 --padding 6 --manifest index.json
+  apmultitool doctor --key license.txt
 """,
     )
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -478,6 +487,9 @@ Examples:
     p.add_argument("--reason", required=True, help="Redaction reason")
     p.add_argument("--box", action="append", help="Box as PAGE,X,Y,WIDTH,HEIGHT")
 
+    p = sub.add_parser("doctor", help="Print local desk and license status as JSON")
+    p.add_argument("--key", help="License key text, or a path to a one-line key file")
+
     # support-bundle
     p = sub.add_parser("support-bundle", help="Generate offline diagnostic support bundle")
     p.add_argument("-o", "--output-dir", default=None,
@@ -487,7 +499,7 @@ Examples:
     configure_logging(args)
     desk_ops = {"scrub", "preflight", "ocr", "redact"}
     bates_desk = args.operation == "bates" and _bates_uses_production_desk(args)
-    if args.operation not in desk_ops and not bates_desk:
+    if args.operation != "doctor" and args.operation not in desk_ops and not bates_desk:
         enforce_offline_license_gate(args)
 
     dispatch = {
@@ -500,6 +512,7 @@ Examples:
         "preflight": handle_production_desk,
         "ocr": handle_production_desk,
         "redact": handle_production_desk,
+        "doctor": handle_doctor,
         "support-bundle": handle_support_bundle,
     }
     dispatch[args.operation](args)

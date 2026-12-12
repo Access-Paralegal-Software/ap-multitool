@@ -199,6 +199,76 @@ def _parse_claims(payload: bytes) -> dict:
     return {"seat": seat, "type": parsed["type"], "exp": expires_on.isoformat()}
 
 
+DOCTOR_VERSION = "1.0.1"
+_KEY_FILE_LIMIT = 4096
+
+
+def doctor_report(key_argument: str | None) -> dict:
+    """Status fields for the doctor command.
+
+    A valid offline key is one seat. The signed payload has no Firm Pack
+    seat count, so this report does not invent one. The dict never includes
+    the key text, the signature, or the seat id.
+    """
+    report = {
+        "version": DOCTOR_VERSION,
+        "rust_production_desk_available": find_binary() is not None,
+        "license_valid": False,
+        "tier": None,
+        "edition": None,
+        "seats": None,
+        "expires_at_iso": None,
+    }
+    token = _key_text_from_argument(key_argument)
+    if token is None:
+        return report
+    try:
+        claims = validate_offline_key(token)
+    except DeskError:
+        return report
+    report["license_valid"] = True
+    report["tier"] = claims["type"]
+    report["edition"] = "seat"
+    report["seats"] = 1
+    report["expires_at_iso"] = claims["exp"]
+    return report
+
+
+def _key_text_from_argument(value: str | None) -> str | None:
+    if value is None:
+        return None
+    token = value.strip()
+    if not token:
+        return None
+    try:
+        path = Path(token)
+        if path.is_file():
+            return _key_text_from_file(path)
+    except OSError:
+        return None
+    if len(token) > _KEY_FILE_LIMIT:
+        return None
+    return token
+
+
+def _key_text_from_file(path: Path) -> str | None:
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(_KEY_FILE_LIMIT + 1)
+    except OSError:
+        return None
+    if not raw or len(raw) > _KEY_FILE_LIMIT:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError:
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return None
+    return lines[0]
+
+
 def _seat_ok(seat: str) -> bool:
     return all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in seat)
 
