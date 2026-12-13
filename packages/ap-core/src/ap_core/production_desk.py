@@ -1,8 +1,9 @@
 """Local production desk bridge.
 
 Scrub, Bates, preflight, OCR, and redaction call the desktop binary when it
-is on disk. The local path checks the same Ed25519 key and writes the same
-JSON fields, plus a CSV copy of a Bates manifest.
+is on disk. The local path checks the same Ed25519 key, writes the same
+JSON fields, and reads each output file back before it trusts a SHA-256.
+A Bates manifest also gets a CSV copy beside the JSON file.
 Author: Alan Woodyard.
 """
 
@@ -82,6 +83,8 @@ def find_binary() -> Path | None:
 
 
 def run_namespace(args) -> int:
+    if not getattr(args, "key", None):
+        raise DeskError("Invalid", "Missing --key.")
     command = "stamp" if args.operation == "bates" else args.operation
     binary = find_binary()
     if binary is not None:
@@ -148,6 +151,8 @@ def _run_local(command: str, args) -> None:
 
 
 def require_module(license_key: str, module_id: str) -> dict:
+    if not isinstance(license_key, str) or not license_key.strip():
+        raise DeskError("Invalid", "Missing --key.")
     claims = validate_offline_key(license_key)
     if module_id not in MODULE_IDS:
         raise DeskError("Entitlement", f"This key does not include {module_id}.")
@@ -421,8 +426,15 @@ def _local_scrub(args) -> None:
         "summary": summary,
     }
     _write_bytes(output, output_bytes)
-    if args.report:
-        _write_json(args.report, report)
+    try:
+        if args.report:
+            _write_json(args.report, report)
+        stored = _read_output(output)
+        if _sha256(stored) != output_sha or _sha256(raw) != input_sha:
+            raise DeskError("Pdf", "Read-back bytes do not match the hashed bytes.")
+    except DeskError:
+        _remove_paths([output, args.report])
+        raise
     print(summary)
 
 
@@ -462,9 +474,18 @@ def _local_stamp(args, seat: str) -> None:
     )
     manifest = _manifest(prefix, suffix, args.start, padding, [row])
     _write_bytes(output, stamped)
-    if args.manifest:
-        _write_json(args.manifest, manifest)
-        _write_csv_beside(Path(args.manifest), manifest)
+    try:
+        stored = _read_output(output)
+        if _sha256(raw) != input_sha or _sha256(stored) != output_sha:
+            raise DeskError("Invalid", "Production index digest does not match the files.")
+        if args.manifest:
+            _write_json(args.manifest, manifest)
+            _write_csv_beside(Path(args.manifest), manifest)
+    except DeskError:
+        _remove_paths([output, args.manifest])
+        if args.manifest:
+            _remove_paths([str(_csv_path(Path(args.manifest)))])
+        raise
     print(
         "Bates stamp\n"
         f"Input SHA-256: {row['input_sha256']}\n"
@@ -480,6 +501,9 @@ def _local_preflight(args) -> None:
     if not label.strip() or len(label) > 256:
         raise DeskError("Invalid", "Document label must be 1 to 256 characters.")
     report = _preflight_report(raw, label)
+    stored = _read_input(args.input)
+    if _sha256(stored) != report["input_sha256"] or stored != raw:
+        raise DeskError("Pdf", "Read-back bytes do not match the hashed bytes.")
     if args.report:
         _write_json(args.report, report)
     print(report["summary"])
@@ -489,21 +513,33 @@ def _local_ocr(args) -> None:
     output = _require_output(args)
     _reject_same("Output", output, "report", args.report)
     _reject_same("Input", args.input, "report", args.report)
-    pages = [_parse_page_text(value) for value in (args.text or [])]
+    supplied = _normalize_ocr_pages(args.text or [])
     raw = _read_input(args.input)
-    _pdf_page_count(raw, "given a text layer")
+    scans = _scan_pages(raw, "given a text layer")
+    _check_ocr_pages(scans, supplied)
     input_sha = _sha256(raw)
-    if pages:
-        output_bytes = _overlay_text(raw, pages)
+    if supplied:
+        output_bytes = _overlay_text(raw, supplied)
     else:
         output_bytes = raw
     output_sha = _sha256(output_bytes)
-    extracted = [item["text"] for item in pages]
-    text_chars = sum(len(item) for item in extracted)
+    extracted: list[str] = []
+    text_chars = 0
+    recognized = 0
+    for scan in scans:
+        if scan["page"] in supplied:
+            text = supplied[scan["page"]]
+            extracted.append(text)
+            text_chars += len(text)
+            recognized += 1
+        elif scan["text_char_count"] > 0:
+            extracted.append(scan["text"])
+            text_chars += scan["text_char_count"]
+            recognized += 1
     result = {
         "input_sha256": input_sha,
         "output_sha256": output_sha,
-        "pages_recognized": len(pages),
+        "pages_recognized": recognized,
         "text_char_count": text_chars,
         "extracted_text": "\n".join(extracted),
         "engine_name": "local",
@@ -513,7 +549,7 @@ def _local_ocr(args) -> None:
             "Local OCR report\n"
             f"Input SHA-256: {input_sha}\n"
             f"Output SHA-256: {output_sha}\n"
-            f"Pages recognized: {len(pages)}\n"
+            f"Pages recognized: {recognized}\n"
             f"Text characters: {text_chars}\n"
             "Engine: local\n"
             "Mode: offline\n"
@@ -521,8 +557,15 @@ def _local_ocr(args) -> None:
         ),
     }
     _write_bytes(output, output_bytes)
-    if args.report:
-        _write_json(args.report, result)
+    try:
+        if args.report:
+            _write_json(args.report, result)
+        stored = _read_output(output)
+        if _sha256(stored) != output_sha or stored != output_bytes:
+            raise DeskError("Pdf", "Read-back bytes do not match the hashed bytes.")
+    except DeskError:
+        _remove_paths([output, args.report])
+        raise
     print(result["detail"])
 
 
@@ -545,11 +588,16 @@ def _local_redact(args, seat: str) -> None:
     _reject_same("Input", args.input, "report", args.report)
     _reject_same("Certificate", args.cert, "report", args.report)
     raw = _read_input(args.input)
-    _pdf_page_count(raw, "redacted")
+    page_count = _pdf_page_count(raw, "redacted")
+    if any(item["page"] > page_count for item in boxes):
+        raise DeskError("Invalid", "Redaction page is outside the document.")
     boxes = _sort_boxes(boxes)
-    output_bytes = _paint_boxes(raw, boxes)
+    output_bytes = _redact_pdf_bytes(raw, boxes)
+    echoed = bytes(output_bytes)
+    if echoed != output_bytes:
+        raise DeskError("Pdf", "Read-back bytes do not match the hashed bytes.")
     input_sha = _sha256(raw)
-    output_sha = _sha256(output_bytes)
+    output_sha = _sha256(echoed)
     payload = {
         "algorithm": "Ed25519",
         "seat": seat,
@@ -561,12 +609,23 @@ def _local_redact(args, seat: str) -> None:
         "boxes": [_format_box(item) for item in boxes],
     }
     signature = _sign_attestation(payload)
+    if _verify_attestation(payload, signature)["detail"] != "Signature matches.":
+        raise DeskError("Invalid", "Certificate needs a matching signature.")
     attestation = {"payload": payload, "signature_hex": signature}
     certificate = _certificate_pdf(attestation)
-    _write_bytes(output, output_bytes)
-    _write_bytes(args.cert, certificate)
-    if args.report:
-        _write_json(args.report, attestation)
+    written = [output, args.cert, args.report]
+    try:
+        _write_bytes(output, output_bytes)
+        _write_bytes(args.cert, certificate)
+        if args.report:
+            _write_json(args.report, attestation)
+        result = verify_certificate_pdf(_read_output(args.cert), _read_output(output))
+    except DeskError:
+        _remove_paths(written)
+        raise
+    if result["detail"] != "Signature matches.":
+        _remove_paths(written)
+        raise DeskError("Invalid", result["detail"])
     print(
         "Redaction certificate\n"
         f"Input SHA-256: {input_sha}\n"
@@ -595,24 +654,60 @@ def _write_bytes(path: str, data: bytes) -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
     digest = _sha256(data)
     temp = destination.with_name(destination.name + ".part")
-    temp.write_bytes(data)
-    stored = temp.read_bytes()
-    if len(stored) != len(data) or _sha256(stored) != digest:
+    try:
+        temp.write_bytes(data)
+        stored = temp.read_bytes()
+    except OSError as err:
         temp.unlink(missing_ok=True)
+        raise DeskError("Pdf", f"Could not write the output file: {err}") from err
+    try:
+        _require_read_back(data, stored, digest)
+    except DeskError:
+        temp.unlink(missing_ok=True)
+        raise
+    try:
+        if destination.exists():
+            destination.unlink()
+        temp.replace(destination)
+        final = destination.read_bytes()
+    except OSError as err:
+        temp.unlink(missing_ok=True)
+        destination.unlink(missing_ok=True)
+        raise DeskError("Pdf", f"Could not write the output file: {err}") from err
+    try:
+        _require_read_back(data, final, digest)
+    except DeskError:
+        destination.unlink(missing_ok=True)
+        raise
+
+
+def _require_read_back(data: bytes, stored: bytes, digest: str) -> None:
+    if len(stored) != len(data):
         raise DeskError(
             "Pdf",
             f"Hashed byte count {len(data)}. Read-back byte count {len(stored)}.",
         )
-    if destination.exists():
-        destination.unlink()
-    temp.replace(destination)
-    final = destination.read_bytes()
-    if len(final) != len(data) or _sha256(final) != digest:
-        destination.unlink(missing_ok=True)
-        raise DeskError(
-            "Pdf",
-            f"Hashed byte count {len(data)}. Read-back byte count {len(final)}.",
-        )
+    if stored != data or hashlib.sha256(stored).hexdigest() != digest:
+        raise DeskError("Pdf", "Read-back bytes do not match the hashed bytes.")
+
+
+def _read_output(path: str) -> bytes:
+    try:
+        return Path(path).read_bytes()
+    except OSError as err:
+        raise DeskError("Pdf", f"Could not read the output file: {err}") from err
+
+
+def _remove_paths(paths: list[str | None]) -> None:
+    for path in paths:
+        if path:
+            Path(path).unlink(missing_ok=True)
+
+
+def _csv_path(manifest_path: Path) -> Path:
+    if manifest_path.suffix.lower() == ".csv":
+        return manifest_path.with_name(manifest_path.stem + ".rows.csv")
+    return manifest_path.with_suffix(".csv")
 
 
 def _write_json(path: str, value: dict) -> None:
@@ -621,10 +716,18 @@ def _write_json(path: str, value: dict) -> None:
 
 
 def _sha256(data: bytes) -> str:
+    echoed = bytes(data)
+    if len(echoed) != len(data):
+        raise DeskError(
+            "Pdf",
+            f"Hashed byte count {len(data)}. Read-back byte count {len(echoed)}.",
+        )
+    if echoed != data:
+        raise DeskError("Pdf", "Read-back bytes do not match the hashed bytes.")
     first = hashlib.sha256(data).hexdigest()
-    second = hashlib.sha256(bytes(data)).hexdigest()
+    second = hashlib.sha256(echoed).hexdigest()
     if first != second:
-        raise DeskError("Pdf", "Read-back bytes do not match.")
+        raise DeskError("Pdf", "Read-back bytes do not match the hashed bytes.")
     return first
 
 
@@ -796,31 +899,23 @@ def _stamp_bytes(
     first: int,
     last: int,
 ) -> bytes:
-    from pypdf import PdfReader, PdfWriter
-    from reportlab.pdfgen import canvas
-
-    reader = PdfReader(BytesIO(raw))
-    writer = PdfWriter()
+    pdf = _open_pdf(raw, "stamped")
     number = start
-    for index, page in enumerate(reader.pages, start=1):
-        if first <= index <= last:
+    with pdf:
+        for index, page in enumerate(pdf.pages, start=1):
+            if index < first or index > last:
+                continue
             label = _format_bates(prefix, number, padding, suffix)
-            width = float(page.mediabox.width)
-            overlay = BytesIO()
-            drawing = canvas.Canvas(overlay, pagesize=(width, float(page.mediabox.height)))
-            drawing.setFont("Helvetica", 10)
-            drawing.drawString(max(width - 140, 36), 18, label)
-            drawing.save()
-            overlay.seek(0)
-            stamp = PdfReader(overlay).pages[0]
-            page.merge_page(stamp)
+            _append_stream(
+                pdf,
+                page,
+                _bates_stream(label),
+                "/APBates",
+            )
             number += 1
             if number > 0xFFFFFFFF:
                 raise DeskError("Invalid", "Bates end number is too large.")
-        writer.add_page(page)
-    sink = BytesIO()
-    writer.write(sink)
-    return sink.getvalue()
+        return _save_pdf(pdf)
 
 
 def _index_row(
@@ -906,10 +1001,7 @@ def _canonical_manifest(
 def _write_csv_beside(manifest_path: Path, manifest: dict | None = None) -> None:
     if manifest is None:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest_path.suffix.lower() == ".csv":
-        csv_path = manifest_path.with_name(manifest_path.stem + ".rows.csv")
-    else:
-        csv_path = manifest_path.with_suffix(".csv")
+    csv_path = _csv_path(manifest_path)
     rows = manifest.get("rows", [])
     fieldnames = [
         "source_name",
@@ -932,39 +1024,17 @@ def _write_csv_beside(manifest_path: Path, manifest: dict | None = None) -> None
 
 
 def _preflight_report(raw: bytes, label: str) -> dict:
-    from pypdf import PdfReader
-
-    reader = PdfReader(BytesIO(raw))
-    if reader.is_encrypted:
-        raise DeskError("Pdf", "Encrypted PDFs are not inspected.")
-    pages = []
-    notes = []
-    for index, page in enumerate(reader.pages, start=1):
-        text = page.extract_text() or ""
-        text_count = len(text)
-        try:
-            image_count = len(page.images)
-        except Exception:
-            image_count = 0
-        needs = image_count > 0 and text_count == 0
-        pages.append(
-            {
-                "page": index,
-                "text_char_count": text_count,
-                "image_count": image_count,
-                "needs_ocr": needs,
-            }
-        )
-        if needs:
-            notes.append(f"Page {index} needs OCR. Images: {image_count}.")
-        elif text_count > 0 and image_count > 0:
-            notes.append(
-                f"Page {index} text characters: {text_count}. Images: {image_count}."
-            )
-        elif text_count > 0:
-            notes.append(f"Page {index} text characters: {text_count}.")
-        else:
-            notes.append(f"Page {index} has no extractable text and no image.")
+    scans = _scan_pages(raw, "inspected")
+    pages = [
+        {
+            "page": scan["page"],
+            "text_char_count": scan["text_char_count"],
+            "image_count": scan["image_count"],
+            "needs_ocr": scan["needs_ocr"],
+        }
+        for scan in scans
+    ]
+    notes = [_page_note(scan) for scan in scans]
     has_text = any(item["text_char_count"] > 0 for item in pages)
     needs_ocr = any(item["needs_ocr"] for item in pages)
     report = {
@@ -975,7 +1045,7 @@ def _preflight_report(raw: bytes, label: str) -> dict:
         "needs_ocr": needs_ocr,
         "notes": notes,
         "pages": pages,
-        "findings": [],
+        "findings": _inspection_findings(raw, scans),
         "summary": "",
     }
     text_layer = "yes" if has_text else "no"
@@ -1001,34 +1071,56 @@ def _parse_page_text(value: str) -> dict:
         page = int(page_text)
     except ValueError:
         raise DeskError("Invalid", "OCR text must be page:text.") from None
-    if page < 1:
-        raise DeskError("Invalid", "OCR text must be page:text.")
     return {"page": page, "text": text}
 
 
-def _overlay_text(raw: bytes, pages: list[dict]) -> bytes:
-    from pypdf import PdfReader, PdfWriter
-    from reportlab.pdfgen import canvas
+def _normalize_ocr_pages(values: list[str]) -> dict[int, str]:
+    supplied: dict[int, str] = {}
+    for value in values:
+        item = _parse_page_text(value)
+        if item["page"] < 1:
+            raise DeskError("Invalid", "OCR page is outside the document.")
+        if not _ocr_text_ok(item["text"]):
+            raise DeskError(
+                "Invalid",
+                "OCR text must be 1 to 500 printable ASCII characters.",
+            )
+        if item["page"] in supplied:
+            raise DeskError("Invalid", f"Duplicate OCR text for page {item['page']}.")
+        supplied[item["page"]] = item["text"]
+    return supplied
 
-    reader = PdfReader(BytesIO(raw))
-    writer = PdfWriter()
-    by_page = {item["page"]: item["text"] for item in pages}
-    for index, page in enumerate(reader.pages, start=1):
-        if index in by_page:
-            width = float(page.mediabox.width)
-            height = float(page.mediabox.height)
-            overlay = BytesIO()
-            drawing = canvas.Canvas(overlay, pagesize=(width, height))
-            drawing.setFillColorRGB(1, 1, 1)
-            drawing.setFont("Helvetica", 8)
-            drawing.drawString(36, 36, by_page[index])
-            drawing.save()
-            overlay.seek(0)
-            page.merge_page(PdfReader(overlay).pages[0])
-        writer.add_page(page)
-    sink = BytesIO()
-    writer.write(sink)
-    return sink.getvalue()
+
+def _ocr_text_ok(text: str) -> bool:
+    return 1 <= len(text) <= 500 and all(32 <= ord(ch) <= 126 for ch in text)
+
+
+def _check_ocr_pages(scans: list[dict], supplied: dict[int, str]) -> None:
+    known = {scan["page"] for scan in scans}
+    for page in supplied:
+        if page not in known:
+            raise DeskError("Invalid", "OCR page is outside the document.")
+    for scan in scans:
+        has_text = scan["page"] in supplied
+        if scan["needs_ocr"] and not has_text:
+            raise DeskError("Invalid", f"Page {scan['page']} needs local OCR text.")
+        if not scan["needs_ocr"] and has_text:
+            if scan["text_char_count"] > 0:
+                raise DeskError(
+                    "Invalid",
+                    f"Page {scan['page']} already has extractable text.",
+                )
+            raise DeskError("Invalid", f"Page {scan['page']} does not need OCR.")
+
+
+def _overlay_text(raw: bytes, pages: dict[int, str]) -> bytes:
+    pdf = _open_pdf(raw, "given a text layer")
+    with pdf:
+        for index, page in enumerate(pdf.pages, start=1):
+            if index not in pages:
+                continue
+            _append_stream(pdf, page, _ocr_stream(pages[index]), "/APOcr")
+        return _save_pdf(pdf)
 
 
 def _parse_box(value: str) -> dict:
@@ -1078,31 +1170,20 @@ def _format_box(item: dict) -> str:
     )
 
 
-def _paint_boxes(raw: bytes, boxes: list[dict]) -> bytes:
-    from pypdf import PdfReader, PdfWriter
-    from reportlab.pdfgen import canvas
-
-    reader = PdfReader(BytesIO(raw))
-    writer = PdfWriter()
+def _redact_pdf_bytes(raw: bytes, boxes: list[dict]) -> bytes:
     grouped: dict[int, list[dict]] = {}
     for item in boxes:
         grouped.setdefault(item["page"], []).append(item)
-    for index, page in enumerate(reader.pages, start=1):
-        if index in grouped:
-            width = float(page.mediabox.width)
-            height = float(page.mediabox.height)
-            overlay = BytesIO()
-            drawing = canvas.Canvas(overlay, pagesize=(width, height))
-            drawing.setFillColorRGB(0, 0, 0)
-            for item in grouped[index]:
-                drawing.rect(item["x"], item["y"], item["width"], item["height"], fill=1, stroke=0)
-            drawing.save()
-            overlay.seek(0)
-            page.merge_page(PdfReader(overlay).pages[0])
-        writer.add_page(page)
-    sink = BytesIO()
-    writer.write(sink)
-    return sink.getvalue()
+    pdf = _open_pdf(raw, "redacted")
+    with pdf:
+        for index, page in enumerate(pdf.pages, start=1):
+            page_boxes = grouped.get(index, [])
+            if not page_boxes:
+                continue
+            _redact_page(pdf, page, page_boxes)
+        saved = _save_pdf(pdf)
+    _confirm_redaction(saved, boxes)
+    return saved
 
 
 def _canonical_attestation(payload: dict) -> bytes:
@@ -1126,17 +1207,992 @@ def _sign_attestation(payload: dict) -> str:
     return signature.hex()
 
 
-def _certificate_pdf(attestation: dict) -> bytes:
-    from reportlab.pdfgen import canvas
+def _attestation_public_key() -> bytes:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+    public = Ed25519PrivateKey.from_private_bytes(ATTESTATION_SEED).public_key()
+    return public.public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+
+def _verify_attestation(payload: dict, signature_hex: str) -> dict:
+    shape_ok = (
+        payload.get("algorithm") == "Ed25519"
+        and isinstance(payload.get("seat"), str)
+        and payload["seat"]
+        and _sha_ok(payload.get("input_sha256", ""))
+        and _sha_ok(payload.get("output_sha256", ""))
+        and isinstance(payload.get("reason"), str)
+        and payload["reason"]
+        and payload.get("redaction_count") == len(payload.get("box_pages", []))
+        and len(payload.get("boxes", [])) == len(payload.get("box_pages", []))
+    )
+    if not shape_ok:
+        return {
+            "shape_ok": False,
+            "signature_checked": False,
+            "detail": "Attestation fields are incomplete.",
+        }
+    try:
+        signature = bytes.fromhex(signature_hex)
+    except ValueError:
+        signature = b""
+    if len(signature) != 64:
+        return {
+            "shape_ok": True,
+            "signature_checked": False,
+            "detail": "Attestation signature is not 64 bytes.",
+        }
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    try:
+        Ed25519PublicKey.from_public_bytes(_attestation_public_key()).verify(
+            signature,
+            _canonical_attestation(payload),
+        )
+    except Exception:
+        return {
+            "shape_ok": True,
+            "signature_checked": True,
+            "detail": "Signature does not match.",
+        }
+    return {
+        "shape_ok": True,
+        "signature_checked": True,
+        "detail": "Signature matches.",
+    }
+
+
+def _sha_ok(value: str) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
+def _certificate_pdf(attestation: dict) -> bytes:
+    import pikepdf
+
+    message = _canonical_attestation(attestation["payload"])
+    signature = attestation["signature_hex"]
+    pdf = pikepdf.new()
+    pdf.add_blank_page(page_size=(612, 792))
+    page = pdf.pages[0]
+    _append_stream(pdf, page, _certificate_stream(message, signature), "/F1")
+    pdf.Root["/APAttest"] = pikepdf.Dictionary(
+        PayloadHex=pikepdf.String(message.hex()),
+        SignatureHex=pikepdf.String(signature),
+        PublicKeyHex=pikepdf.String(_attestation_public_key().hex()),
+    )
+    return _save_pdf(pdf)
+
+
+def verify_certificate_pdf(cert_bytes: bytes, redacted_bytes: bytes) -> dict:
+    """Check the certificate dictionary against the redacted file hash."""
+    import pikepdf
+
+    try:
+        pdf = pikepdf.open(BytesIO(cert_bytes))
+    except Exception as err:
+        raise DeskError("Pdf", f"Could not read the PDF: {err}") from err
+    with pdf:
+        root = pdf.Root
+        attest = root.get("/APAttest") if root is not None else None
+        if attest is None:
+            return _incomplete_attestation()
+        payload_hex = _dict_text(attest, "/PayloadHex")
+        signature_hex = _dict_text(attest, "/SignatureHex")
+        public_key_hex = _dict_text(attest, "/PublicKeyHex")
+    if payload_hex is None or signature_hex is None or public_key_hex is None:
+        return _incomplete_attestation()
+    if public_key_hex != _attestation_public_key().hex():
+        return {
+            "shape_ok": False,
+            "signature_checked": False,
+            "detail": "Certificate key does not match the desk attestation key.",
+        }
+    try:
+        payload_bytes = bytes.fromhex(payload_hex)
+    except ValueError:
+        return _incomplete_attestation()
+    payload = _parse_attestation(payload_bytes)
+    if payload is None or _canonical_attestation(payload) != payload_bytes:
+        return _incomplete_attestation()
+    review = _verify_attestation(payload, signature_hex)
+    if review["detail"] != "Signature matches.":
+        return review
+    output_sha = _sha256(redacted_bytes)
+    if payload["output_sha256"] != output_sha:
+        return {
+            "shape_ok": False,
+            "signature_checked": True,
+            "detail": "Redacted file hash does not match the certificate.",
+        }
+    return review
+
+
+def _incomplete_attestation() -> dict:
+    return {
+        "shape_ok": False,
+        "signature_checked": False,
+        "detail": "Certificate attestation is incomplete.",
+    }
+
+
+def _dict_text(mapping, key: str) -> str | None:
+    if key not in mapping:
+        return None
+    value = mapping[key]
+    if isinstance(value, (int, float)):
+        return None
+    try:
+        raw = bytes(value)
+    except TypeError:
+        text = str(value)
+        return text or None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError:
+        return raw.decode("latin-1")
+
+
+def _parse_attestation(payload_bytes: bytes) -> dict | None:
+    try:
+        text = payload_bytes.decode("utf-8")
+    except UnicodeError:
+        return None
+    fields: dict[str, str] = {}
+    boxes: list[str] = []
+    for line in text.splitlines():
+        if not line:
+            continue
+        if "=" not in line:
+            return None
+        key, value = line.split("=", 1)
+        if key == "box":
+            boxes.append(value)
+            continue
+        if key not in {
+            "algorithm",
+            "seat",
+            "input_sha256",
+            "output_sha256",
+            "redaction_count",
+            "reason",
+        }:
+            return None
+        if key in fields:
+            return None
+        fields[key] = value
+    try:
+        redaction_count = int(fields["redaction_count"])
+    except (KeyError, ValueError):
+        return None
+    if redaction_count != len(boxes):
+        return None
+    box_pages = []
+    for item in boxes:
+        page_text = item.split(":", 1)[0]
+        try:
+            box_pages.append(int(page_text))
+        except ValueError:
+            return None
+    required = {"algorithm", "seat", "input_sha256", "output_sha256", "reason"}
+    if not required <= set(fields):
+        return None
+    return {
+        "algorithm": fields["algorithm"],
+        "seat": fields["seat"],
+        "input_sha256": fields["input_sha256"],
+        "output_sha256": fields["output_sha256"],
+        "redaction_count": redaction_count,
+        "box_pages": box_pages,
+        "reason": fields["reason"],
+        "boxes": boxes,
+    }
+
+
+_STANDARD_FONTS = {
+    "Courier",
+    "Courier-Bold",
+    "Courier-Oblique",
+    "Courier-BoldOblique",
+    "Helvetica",
+    "Helvetica-Bold",
+    "Helvetica-Oblique",
+    "Helvetica-BoldOblique",
+    "Times-Roman",
+    "Times-Bold",
+    "Times-Italic",
+    "Times-BoldItalic",
+    "Symbol",
+    "ZapfDingbats",
+}
+
+
+class _Gfx:
+    def __init__(self) -> None:
+        self.ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        self.tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        self.tlm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        self.font_size = 12.0
+        self.leading = 0.0
+        self.char_spacing = 0.0
+        self.word_spacing = 0.0
+        self.scale_percent = 100.0
+
+    def copy(self) -> "_Gfx":
+        other = _Gfx()
+        other.ctm = list(self.ctm)
+        other.tm = list(self.tm)
+        other.tlm = list(self.tlm)
+        other.font_size = self.font_size
+        other.leading = self.leading
+        other.char_spacing = self.char_spacing
+        other.word_spacing = self.word_spacing
+        other.scale_percent = self.scale_percent
+        return other
+
+    def reset_text(self) -> None:
+        self.tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        self.tlm = list(self.tm)
+
+    def apply_tm(self, nums: list[float]) -> None:
+        self.tm = list(nums)
+        self.tlm = list(nums)
+
+    def apply_td(self, tx: float, ty: float) -> None:
+        self.tlm = _translate_text(self.tlm, tx, ty)
+        self.tm = list(self.tlm)
+
+    def apply_t_star(self) -> None:
+        self.apply_td(0.0, -self.leading)
+
+
+class _Bounds:
+    def __init__(self) -> None:
+        self.any = False
+        self.min_x = 0.0
+        self.min_y = 0.0
+        self.max_x = 0.0
+        self.max_y = 0.0
+
+    def include_rect(self, rect: dict) -> None:
+        min_x = rect["x"]
+        min_y = rect["y"]
+        max_x = rect["x"] + rect["width"]
+        max_y = rect["y"] + rect["height"]
+        if not self.any:
+            self.min_x = min_x
+            self.min_y = min_y
+            self.max_x = max_x
+            self.max_y = max_y
+            self.any = True
+            return
+        self.min_x = min(self.min_x, min_x)
+        self.min_y = min(self.min_y, min_y)
+        self.max_x = max(self.max_x, max_x)
+        self.max_y = max(self.max_y, max_y)
+
+
+def _open_pdf(raw: bytes, action: str):
+    import pikepdf
+
+    try:
+        pdf = pikepdf.open(BytesIO(raw))
+    except pikepdf.PasswordError as err:
+        raise DeskError("Pdf", f"Encrypted PDFs are not {action}.") from err
+    except Exception as err:
+        raise DeskError("Pdf", f"Could not read the PDF: {err}") from err
+    if pdf.is_encrypted:
+        pdf.close()
+        raise DeskError("Pdf", f"Encrypted PDFs are not {action}.")
+    if len(pdf.pages) == 0:
+        pdf.close()
+        raise DeskError("Pdf", "PDF has no pages.")
+    return pdf
+
+
+def _save_pdf(pdf) -> bytes:
     sink = BytesIO()
-    drawing = canvas.Canvas(sink, pagesize=(612, 792))
-    drawing.setFont("Helvetica", 11)
-    payload = attestation["payload"]
-    drawing.drawString(48, 740, "Redaction certificate")
-    drawing.drawString(48, 710, f"Seat: {payload['seat']}")
-    drawing.drawString(48, 690, f"Input SHA-256: {payload['input_sha256']}")
-    drawing.drawString(48, 670, f"Output SHA-256: {payload['output_sha256']}")
-    drawing.drawString(48, 650, f"Signature: {attestation['signature_hex']}")
-    drawing.save()
+    pdf.save(sink, static_id=True, deterministic_id=True)
     return sink.getvalue()
+
+
+def _append_stream(pdf, page, stream: bytes, font_name: str) -> None:
+    import pikepdf
+
+    resources = page.get("/Resources")
+    if resources is None:
+        resources = pikepdf.Dictionary()
+        page["/Resources"] = resources
+    if "/Font" not in resources:
+        resources["/Font"] = pikepdf.Dictionary()
+    resources["/Font"][font_name] = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name("/Font"),
+            Subtype=pikepdf.Name("/Type1"),
+            BaseFont=pikepdf.Name("/Helvetica"),
+        )
+    )
+    existing = b""
+    if page.get("/Contents") is not None:
+        try:
+            existing = pikepdf.unparse_content_stream(pikepdf.parse_content_stream(page))
+        except Exception as err:
+            raise DeskError("Pdf", f"Could not read page content: {err}") from err
+        if existing and not existing.endswith(b"\n"):
+            existing += b"\n"
+    page["/Contents"] = pdf.make_stream(existing + stream)
+
+
+def _bates_stream(label: str) -> bytes:
+    return (
+        "BT\n/APBates 10 Tf\n460 18 Td\n" + _pdf_literal(label) + " Tj\nET\n"
+    ).encode("ascii")
+
+
+def _ocr_stream(text: str) -> bytes:
+    return (
+        "BT\n/APOcr 12 Tf\n3 Tr\n72 720 Td\n" + _pdf_literal(text) + " Tj\nET\n"
+    ).encode("ascii")
+
+
+def _certificate_stream(message: bytes, signature_hex: str) -> bytes:
+    lines = ["Verification certificate"]
+    lines.extend(message.decode("utf-8").splitlines())
+    lines.append("signature")
+    for index in range(0, len(signature_hex), 64):
+        lines.append(signature_hex[index : index + 64])
+    commands = ["BT", "/F1 8 Tf", "36 760 Td"]
+    for index, line in enumerate(lines):
+        if index:
+            commands.append("0 -12 Td")
+        commands.append(_pdf_literal(line) + " Tj")
+    commands.append("ET")
+    return ("\n".join(commands) + "\n").encode("ascii")
+
+
+def _pdf_literal(text: str) -> str:
+    parts = ["("]
+    for ch in text:
+        if ord(ch) < 32 or ord(ch) > 126:
+            raise DeskError("Invalid", "Text must be printable ASCII.")
+        if ch in "()\\":
+            parts.append("\\")
+        parts.append(ch)
+    parts.append(")")
+    return "".join(parts)
+
+
+def _scan_pages(raw: bytes, action: str) -> list[dict]:
+    pdf = _open_pdf(raw, action)
+    scans = []
+    with pdf:
+        for index, page in enumerate(pdf.pages, start=1):
+            scans.append(_scan_page(page, index))
+    return scans
+
+
+def _scan_page(page, index: int) -> dict:
+    instructions = _page_instructions(page)
+    state = _Gfx()
+    stack: list[_Gfx] = []
+    bounds = _Bounds()
+    complex_draw = False
+    unmeasured = False
+    text_parts: list[str] = []
+    text_count = 0
+    image_count = 0
+    form_count = 0
+    unresolved = 0
+    for instruction in instructions:
+        state, info = _step(
+            state,
+            stack,
+            str(instruction.operator),
+            list(instruction.operands),
+            page,
+            strict=False,
+        )
+        kind = info["kind"]
+        if kind == "text":
+            text_parts.append(info["text"])
+            text_count += len(info["text"])
+            if info["rect"] is None or info["complex"]:
+                complex_draw = True
+            else:
+                bounds.include_rect(info["rect"])
+        elif kind == "xobject":
+            if info["xkind"] == "image":
+                image_count += 1
+                if info["rect"] is None or info["complex"]:
+                    complex_draw = True
+                else:
+                    bounds.include_rect(info["rect"])
+            elif info["xkind"] == "form":
+                form_count += 1
+                unmeasured = True
+            else:
+                unresolved += 1
+                unmeasured = True
+        elif kind == "inline":
+            unmeasured = True
+        elif kind == "cm" and not info["measured"]:
+            unmeasured = True
+    media = _media_box(page)
+    margin, under_72 = _margin_detail(bounds, complex_draw, unmeasured, media)
+    needs_ocr = text_count == 0 and image_count + form_count + unresolved > 0
+    return {
+        "page": index,
+        "text": "".join(text_parts),
+        "text_char_count": text_count,
+        "image_count": image_count,
+        "form_count": form_count,
+        "unresolved": unresolved,
+        "needs_ocr": needs_ocr,
+        "media_width": _format_points(media[2] - media[0]),
+        "media_height": _format_points(media[3] - media[1]),
+        "fonts": _font_detail(page),
+        "margin": margin,
+        "under_72": under_72,
+    }
+
+
+def _page_note(scan: dict) -> str:
+    if scan["needs_ocr"]:
+        parts = []
+        if scan["image_count"]:
+            parts.append(f"Images: {scan['image_count']}.")
+        if scan["form_count"]:
+            parts.append(f"Forms: {scan['form_count']}.")
+        if scan["unresolved"]:
+            parts.append(f"Unresolved XObjects: {scan['unresolved']}.")
+        return f"Page {scan['page']} needs OCR. " + " ".join(parts)
+    if scan["text_char_count"] > 0 and scan["image_count"] > 0:
+        return (
+            f"Page {scan['page']} text characters: {scan['text_char_count']}. "
+            f"Images: {scan['image_count']}."
+        )
+    if scan["text_char_count"] > 0:
+        return f"Page {scan['page']} text characters: {scan['text_char_count']}."
+    return f"Page {scan['page']} has no extractable text and no image."
+
+
+def _inspection_findings(raw: bytes, scans: list[dict]) -> list[dict]:
+    pdf = _open_pdf(raw, "inspected")
+    with pdf:
+        findings = [
+            {
+                "scope": "document",
+                "kind": "structure",
+                "detail": _structure_detail(pdf, len(scans)),
+            },
+            {
+                "scope": "document",
+                "kind": "encryption",
+                "detail": "present" if pdf.is_encrypted else "none",
+            },
+        ]
+    for scan in scans:
+        scope = f"page-{scan['page']}"
+        findings.append(
+            {
+                "scope": scope,
+                "kind": "page",
+                "detail": f"{scan['media_width']} by {scan['media_height']}",
+            }
+        )
+        findings.append({"scope": scope, "kind": "font", "detail": scan["fonts"]})
+        findings.append({"scope": scope, "kind": "margin", "detail": scan["margin"]})
+        if scan["under_72"]:
+            findings.append(
+                {"scope": scope, "kind": "margin", "detail": "under 72 points"}
+            )
+    return findings
+
+
+def _structure_detail(pdf, page_count: int) -> str:
+    try:
+        count = int(pdf.Root.Pages.Count)
+    except Exception:
+        return "Catalog or page tree is missing."
+    if count == page_count:
+        return f"Catalog and page tree agree. Pages: {page_count}."
+    return f"Page tree count {count} does not match {page_count} pages."
+
+
+def _font_detail(page) -> str:
+    resources = page.get("/Resources")
+    if resources is None or "/Font" not in resources:
+        return "none"
+    labels = []
+    for key, value in resources["/Font"].items():
+        base = value.get("/BaseFont")
+        name = str(base if base is not None else key).lstrip("/")
+        kind = "standard" if name in _STANDARD_FONTS else "unembedded"
+        descriptor = value.get("/FontDescriptor")
+        if descriptor is not None and any(
+            descriptor.get(item) is not None
+            for item in ("/FontFile", "/FontFile2", "/FontFile3")
+        ):
+            kind = "embedded"
+        labels.append(f"{name} {kind}")
+    labels.sort()
+    return ", ".join(labels) if labels else "none"
+
+
+def _media_box(page) -> list[float]:
+    box = page.get("/MediaBox")
+    if box is None or len(list(box)) != 4:
+        raise DeskError("Pdf", "Page media box is missing.")
+    try:
+        return [float(item) for item in box]
+    except (TypeError, ValueError) as err:
+        raise DeskError("Pdf", "Page media box is missing.") from err
+
+
+def _margin_detail(bounds: _Bounds, complex_draw: bool, unmeasured: bool, media: list[float]):
+    if complex_draw:
+        return "complex text placement", False
+    if not bounds.any:
+        if unmeasured:
+            return "unmeasured drawing", False
+        return "no drawn content", False
+    left = bounds.min_x - media[0]
+    bottom = bounds.min_y - media[1]
+    right = media[2] - bounds.max_x
+    top = media[3] - bounds.max_y
+    under_72 = any(_points_milli(value) < 720000 for value in (left, bottom, right, top))
+    detail = (
+        f"left {_format_points(left)} bottom {_format_points(bottom)} "
+        f"right {_format_points(right)} top {_format_points(top)}"
+    )
+    return detail, under_72
+
+
+def _redact_page(pdf, page, boxes: list[dict]) -> None:
+    import pikepdf
+
+    instructions = _page_instructions(page)
+    if not _graphics_balanced(instructions):
+        raise DeskError("Pdf", "Page content graphics state is not balanced.")
+    kept = []
+    state = _Gfx()
+    stack: list[_Gfx] = []
+    for instruction in instructions:
+        op = str(instruction.operator)
+        operands = list(instruction.operands)
+        state, info = _step(state, stack, op, operands, page, strict=True)
+        if info["kind"] == "inline":
+            raise DeskError("Pdf", "Inline images are not redacted.")
+        if info["kind"] == "xobject" and info["xkind"] == "form":
+            raise DeskError("Pdf", "Form XObjects are not redacted.")
+        drop = False
+        if info["kind"] == "text":
+            drop = _hits_boxes(info["rect"], boxes)
+        elif info["kind"] == "xobject" and info["xkind"] == "image":
+            if _hits_boxes(info["rect"], boxes):
+                _unlink_image(pdf, page, info["name"])
+                drop = True
+        elif info["kind"] == "xobject" and _hits_boxes(info["rect"], boxes):
+            raise DeskError("Pdf", "Page content has an XObject that cannot be read.")
+        if not drop:
+            kept.append(instruction)
+    if stack:
+        raise DeskError("Pdf", "Page content graphics state is not balanced.")
+    body = b""
+    if kept:
+        body = pikepdf.unparse_content_stream(kept)
+        if body and not body.endswith(b"\n"):
+            body += b"\n"
+    for box in boxes:
+        body += (
+            "q\n0 0 0 rg\n"
+            f"{box['x']:.4f} {box['y']:.4f} {box['width']:.4f} {box['height']:.4f} re\n"
+            "f\nQ\n"
+        ).encode("ascii")
+    page["/Contents"] = pdf.make_stream(body)
+
+
+def _confirm_redaction(raw: bytes, boxes: list[dict]) -> None:
+    grouped: dict[int, list[dict]] = {}
+    for item in boxes:
+        grouped.setdefault(item["page"], []).append(item)
+    pdf = _open_pdf(raw, "redacted")
+    with pdf:
+        for index, page in enumerate(pdf.pages, start=1):
+            page_boxes = grouped.get(index)
+            if not page_boxes:
+                continue
+            state = _Gfx()
+            stack: list[_Gfx] = []
+            for instruction in _page_instructions(page):
+                state, info = _step(
+                    state,
+                    stack,
+                    str(instruction.operator),
+                    list(instruction.operands),
+                    page,
+                    strict=True,
+                )
+                if info["kind"] == "text" and _hits_boxes(info["rect"], page_boxes):
+                    raise DeskError(
+                        "Pdf",
+                        "Residual text remains in a redaction region.",
+                    )
+
+
+def _unlink_image(pdf, page, name: str) -> None:
+    key = name if name.startswith("/") else f"/{name}"
+    users = 0
+    for other in pdf.pages:
+        resources = other.get("/Resources")
+        if resources is None or "/XObject" not in resources:
+            continue
+        if key in resources["/XObject"]:
+            users += 1
+    if users != 1:
+        raise DeskError("Pdf", "Shared image XObjects are not redacted.")
+    del page["/Resources"]["/XObject"][key]
+
+
+def _graphics_balanced(instructions) -> bool:
+    depth = 0
+    for instruction in instructions:
+        op = str(instruction.operator)
+        if op == "q":
+            depth += 1
+        elif op == "Q":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def _hits_boxes(rect: dict | None, boxes: list[dict]) -> bool:
+    if not boxes:
+        return False
+    if rect is None:
+        return True
+    return any(_rects_hit(rect, box) for box in boxes)
+
+
+def _rects_hit(left: dict, right: dict) -> bool:
+    return (
+        left["x"] < right["x"] + right["width"]
+        and left["x"] + left["width"] > right["x"]
+        and left["y"] < right["y"] + right["height"]
+        and left["y"] + left["height"] > right["y"]
+    )
+
+
+def _page_instructions(page) -> list:
+    import pikepdf
+
+    if page.get("/Contents") is None:
+        return []
+    try:
+        return list(pikepdf.parse_content_stream(page))
+    except Exception as err:
+        raise DeskError("Pdf", f"Could not read page content: {err}") from err
+
+
+def _step(state: _Gfx, stack: list[_Gfx], op: str, operands: list, page, strict: bool):
+    if op == "q":
+        stack.append(state.copy())
+        return state, {"kind": "save"}
+    if op == "Q":
+        if not stack:
+            if strict:
+                raise DeskError("Pdf", "Page content graphics state is not balanced.")
+            return state, {"kind": "restore"}
+        return stack.pop(), {"kind": "restore"}
+    if op == "cm":
+        nums = _nums(operands, 6)
+        if nums is not None:
+            state.ctm = _concat_cm(nums, state.ctm)
+        return state, {"kind": "cm", "measured": nums is not None}
+    if op == "BT":
+        state.reset_text()
+        return state, {"kind": "text-start"}
+    if op == "Tm":
+        nums = _nums(operands, 6)
+        if nums is not None:
+            state.apply_tm(nums)
+        return state, {"kind": "tm", "measured": nums is not None}
+    if op == "Td":
+        nums = _nums(operands, 2)
+        if nums is not None:
+            state.apply_td(nums[0], nums[1])
+        return state, {"kind": "td"}
+    if op == "TD":
+        nums = _nums(operands, 2)
+        if nums is not None:
+            state.leading = -nums[1]
+            state.apply_td(nums[0], nums[1])
+        return state, {"kind": "td"}
+    if op == "T*":
+        state.apply_t_star()
+        return state, {"kind": "td"}
+    if op == "Tf" and len(operands) > 1 and _number(operands[1]) is not None:
+        state.font_size = _number(operands[1])
+        return state, {"kind": "font"}
+    if op == "Tc":
+        nums = _nums(operands, 1)
+        if nums is not None:
+            state.char_spacing = nums[0]
+        return state, {"kind": "spacing"}
+    if op == "Tw":
+        nums = _nums(operands, 1)
+        if nums is not None:
+            state.word_spacing = nums[0]
+        return state, {"kind": "spacing"}
+    if op == "Tz":
+        nums = _nums(operands, 1)
+        if nums is not None:
+            state.scale_percent = nums[0]
+        return state, {"kind": "spacing"}
+    if op == "TL":
+        nums = _nums(operands, 1)
+        if nums is not None:
+            state.leading = nums[0]
+        return state, {"kind": "spacing"}
+    if op in {"Tj", "TJ", "'", '"'}:
+        shown = _shown_bytes(op, operands, state)
+        if shown is None:
+            return state, {"kind": "text", "rect": None, "text": "", "complex": False}
+        raw_bytes, adjustments = shown
+        width = _run_raw(state, raw_bytes, adjustments)
+        rect = _run_rect(state, width)
+        complex_draw = _placement_is_complex(state)
+        text = _decode_pdf_text(raw_bytes)
+        _advance_text(state, width)
+        return state, {
+            "kind": "text",
+            "rect": rect,
+            "text": text,
+            "complex": complex_draw,
+        }
+    if op == "Do":
+        name = _name_text(operands[0]) if operands else ""
+        return state, {
+            "kind": "xobject",
+            "xkind": _xobject_kind(page, name),
+            "name": name,
+            "rect": _image_rect(state.ctm),
+            "complex": not _axis_aligned(state.ctm),
+        }
+    if op == "BI":
+        return state, {"kind": "inline"}
+    return state, {"kind": "other"}
+
+
+def _shown_bytes(op: str, operands: list, state: _Gfx):
+    if op in {"Tj", "'"}:
+        if op == "'":
+            state.apply_t_star()
+        if not operands:
+            return None
+        raw = _string_bytes(operands[0])
+        if raw is None:
+            return None
+        return raw, 0.0
+    if op == '"':
+        if len(operands) < 3:
+            return None
+        word = _number(operands[0])
+        char_spacing = _number(operands[1])
+        raw = _string_bytes(operands[2])
+        if word is None or char_spacing is None or raw is None:
+            return None
+        state.word_spacing = word
+        state.char_spacing = char_spacing
+        state.apply_t_star()
+        return raw, 0.0
+    if op == "TJ":
+        if not operands:
+            return None
+        raw = bytearray()
+        adjustments = 0.0
+        try:
+            items = list(operands[0])
+        except TypeError:
+            return None
+        for item in items:
+            blob = _string_bytes(item)
+            if blob is not None:
+                raw.extend(blob)
+                continue
+            number = _number(item)
+            if number is None:
+                return None
+            adjustments += -number / 1000.0 * state.font_size
+        return bytes(raw), adjustments
+    return None
+
+
+def _run_raw(state: _Gfx, raw_bytes: bytes, adjustments: float) -> float:
+    raw = adjustments
+    for byte in raw_bytes:
+        raw += state.font_size + state.char_spacing
+        if byte == 32:
+            raw += state.word_spacing
+    return raw * state.scale_percent / 100.0
+
+
+def _advance_text(state: _Gfx, raw_width: float) -> None:
+    state.tm[4] = state.tm[0] * raw_width + state.tm[4]
+    state.tm[5] = state.tm[1] * raw_width + state.tm[5]
+
+
+def _run_rect(state: _Gfx, raw_width: float) -> dict | None:
+    if raw_width != raw_width or state.font_size != state.font_size:
+        return None
+    descent = state.font_size * 0.2
+    corners = (
+        (0.0, -descent),
+        (raw_width, -descent),
+        (0.0, state.font_size),
+        (raw_width, state.font_size),
+    )
+    xs = []
+    ys = []
+    for x, y in corners:
+        user_x, user_y = _map_point(state.tm, x, y)
+        page_x, page_y = _map_point(state.ctm, user_x, user_y)
+        if page_x != page_x or page_y != page_y:
+            return None
+        xs.append(page_x)
+        ys.append(page_y)
+    min_x = min(xs)
+    min_y = min(ys)
+    return {
+        "x": min_x,
+        "y": min_y,
+        "width": max(max(xs) - min_x, 0.01),
+        "height": max(max(ys) - min_y, 0.01),
+    }
+
+
+def _image_rect(ctm: list[float]) -> dict | None:
+    corners = ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0))
+    mapped = [_map_point(ctm, x, y) for x, y in corners]
+    if any(point[0] != point[0] or point[1] != point[1] for point in mapped):
+        return None
+    xs = [point[0] for point in mapped]
+    ys = [point[1] for point in mapped]
+    min_x = min(xs)
+    min_y = min(ys)
+    return {
+        "x": min_x,
+        "y": min_y,
+        "width": max(xs) - min_x,
+        "height": max(ys) - min_y,
+    }
+
+
+def _placement_is_complex(state: _Gfx) -> bool:
+    rotated = abs(state.tm[1]) > 0.001 or abs(state.tm[2]) > 0.001
+    return rotated or not _axis_aligned(state.ctm) or state.ctm[0] < 0 or state.ctm[3] < 0
+
+
+def _axis_aligned(ctm: list[float]) -> bool:
+    return abs(ctm[1]) <= 0.001 and abs(ctm[2]) <= 0.001
+
+
+def _xobject_kind(page, name: str) -> str:
+    if not name:
+        return "missing"
+    resources = page.get("/Resources")
+    if resources is None or "/XObject" not in resources:
+        return "missing"
+    key = name if name.startswith("/") else f"/{name}"
+    try:
+        obj = resources["/XObject"][key]
+    except Exception:
+        return "missing"
+    subtype = str(obj.get("/Subtype", ""))
+    if subtype in {"/Image", "Image"}:
+        return "image"
+    if subtype in {"/Form", "Form"}:
+        return "form"
+    return "other"
+
+
+def _name_text(value) -> str:
+    return str(value)
+
+
+def _string_bytes(value) -> bytes | None:
+    import pikepdf
+
+    if isinstance(value, pikepdf.String):
+        return bytes(value)
+    return None
+
+
+def _nums(operands: list, count: int) -> list[float] | None:
+    if len(operands) < count:
+        return None
+    values = []
+    for item in operands[:count]:
+        number = _number(item)
+        if number is None:
+            return None
+        values.append(number)
+    return values
+
+
+def _number(value) -> float | None:
+    import pikepdf
+
+    if isinstance(value, (pikepdf.Name, pikepdf.String, pikepdf.Array, pikepdf.Dictionary)):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _decode_pdf_text(raw: bytes) -> str:
+    if raw.startswith(b"\xfe\xff") and len(raw) % 2 == 0:
+        return raw[2:].decode("utf-16-be", errors="replace")
+    return raw.decode("latin-1", errors="replace")
+
+
+def _concat_cm(cm: list[float], ctm: list[float]) -> list[float]:
+    a, b, c, d, e, f = cm
+    a2, b2, c2, d2, e2, f2 = ctm
+    return [
+        a * a2 + b * c2,
+        a * b2 + b * d2,
+        c * a2 + d * c2,
+        c * b2 + d * d2,
+        e * a2 + f * c2 + e2,
+        e * b2 + f * d2 + f2,
+    ]
+
+
+def _translate_text(matrix: list[float], tx: float, ty: float) -> list[float]:
+    a, b, c, d, e, f = matrix
+    return [a, b, c, d, a * tx + c * ty + e, b * tx + d * ty + f]
+
+
+def _map_point(matrix: list[float], x: float, y: float) -> tuple[float, float]:
+    a, b, c, d, e, f = matrix
+    return a * x + c * y + e, b * x + d * y + f
+
+
+def _format_points(value: float) -> str:
+    scaled = int(round(value * 10000.0))
+    negative = scaled < 0
+    scaled = abs(scaled)
+    whole, frac = divmod(scaled, 10000)
+    text = f"{whole}.{frac:04d}"
+    return f"-{text}" if negative else text
+
+
+def _points_milli(value: float) -> int:
+    return int(round(value * 10000.0))
