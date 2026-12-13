@@ -1,7 +1,7 @@
-"""cli.py — APMultitool command-line interface.
+"""APMultitool command-line interface.
 
 Headless execution of core document operations via DocEngine.
-All output intended for downstream consumption goes to stdout; logs go to stderr.
+Stdout carries results. Logs go to stderr.
 """
 
 import argparse
@@ -40,11 +40,11 @@ def configure_logging(args):
 
 
 def enforce_offline_license_gate(args) -> None:
-    """Gate CLI operations on cached entitlement / local trial — never call Keygen online.
+    """Gate CLI operations on the cached entitlement. This gate does not call Keygen.
 
-    ``--help`` / ``--version`` never reach this function (argparse exits first).
-    A valid signed cache runs fully air-gapped; only activation of a raw key
-    (desktop UI path) requires network.
+    Help and version exit in argparse before this function runs.
+    A valid signed cache runs with no network. Activation of a raw key in the
+    desktop window is the path that needs a network.
     """
     from core.licensing import evaluate_offline_access
 
@@ -392,6 +392,9 @@ Examples:
   apmultitool bates -i document.pdf --prefix CONF --start-number 1000 --padding 6
   apmultitool scrub --key KEY --input in.pdf --output out.pdf --report scrub.json
   apmultitool bates --key KEY --input in.pdf --output out.pdf --prefix PROD --start 1 --padding 6 --manifest index.json
+  apmultitool preflight --key KEY --input in.pdf --report preflight.json
+  apmultitool ocr --key KEY --input in.pdf --output out.pdf --text 1:Hello --report ocr.json
+  apmultitool redact --key KEY --input in.pdf --output out.pdf --cert cert.pdf --reason Privilege --box 1,72,100,200,20 --report redact.json
   apmultitool doctor --key license.txt
 """,
     )

@@ -58,11 +58,21 @@ def _restore_desk(previous):
 
 
 def test_desk_help_lists_rust_flags():
-    for command in ("scrub", "preflight", "ocr", "redact", "bates"):
+    expected = {
+        "scrub": ("--output", "--report"),
+        "preflight": ("--report",),
+        "ocr": ("--output", "--text", "--report"),
+        "redact": ("--output", "--cert", "--reason", "--box", "--report"),
+        "bates": ("--output", "--prefix", "--start", "--padding", "--suffix", "--pages", "--source", "--manifest"),
+    }
+    for command, flags in expected.items():
         res = run_cli([command, "--help"])
-        assert res.returncode == 0
+        assert res.returncode == 0, res.stderr
         assert "--key" in res.stdout
         assert "--input" in res.stdout
+        for flag in flags:
+            assert flag in res.stdout
+        assert "\u2014" not in res.stdout
 
 
 def test_scrub_rejects_bad_key(tmp_path):
@@ -303,6 +313,400 @@ def test_doctor_rejects_bad_key_without_echo(tmp_path):
         assert secret not in res.stderr
         assert marker not in res.stdout
         assert marker not in res.stderr
+
+
+def _sha256_file(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _png_file(path: Path) -> None:
+    import struct
+    import zlib
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    raw = b"\x00\xff\x00\x00"
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _image_pdf(path: Path) -> None:
+    from reportlab.pdfgen import canvas
+
+    png = path.with_suffix(".png")
+    _png_file(png)
+    drawing = canvas.Canvas(str(path), pagesize=(612, 792))
+    drawing.drawImage(str(png), 100, 100, 80, 80, mask="auto")
+    drawing.save()
+
+
+def _labeled_pdf(path: Path) -> None:
+    from reportlab.pdfgen import canvas
+
+    drawing = canvas.Canvas(str(path), pagesize=(612, 792))
+    drawing.setFont("Helvetica", 12)
+    drawing.drawString(72, 700, "KEEP-THIS")
+    drawing.drawString(72, 100, "SECRET-TOKEN")
+    drawing.save()
+
+
+def _run_twice(args: list[str]) -> tuple[subprocess.CompletedProcess, subprocess.CompletedProcess]:
+    first = run_cli(args)
+    second = run_cli(args)
+    return first, second
+
+
+def test_bad_keys_write_no_desk_output(tmp_path):
+    source = tmp_path / "in.pdf"
+    _blank_pdf(source)
+    jobs = [
+        ["scrub", "--output", str(tmp_path / "scrub.pdf"), "--report", str(tmp_path / "scrub.json")],
+        [
+            "bates",
+            "--output",
+            str(tmp_path / "stamp.pdf"),
+            "--prefix",
+            "PROD",
+            "--start",
+            "1",
+            "--padding",
+            "4",
+            "--manifest",
+            str(tmp_path / "index.json"),
+        ],
+        ["preflight", "--report", str(tmp_path / "preflight.json")],
+        ["ocr", "--output", str(tmp_path / "ocr.pdf"), "--report", str(tmp_path / "ocr.json")],
+        [
+            "redact",
+            "--output",
+            str(tmp_path / "redact.pdf"),
+            "--cert",
+            str(tmp_path / "cert.pdf"),
+            "--reason",
+            "Privilege",
+            "--box",
+            "1,10,10,20,20",
+            "--report",
+            str(tmp_path / "redact.json"),
+        ],
+    ]
+    previous = _force_local_desk()
+    try:
+        for job in jobs:
+            res = run_cli([job[0], "--key", "not-a-key", "--input", str(source), *job[1:]])
+            assert res.returncode == 1, res.stderr
+            assert "License key is not valid." in res.stderr
+            assert "not-a-key" not in res.stdout
+    finally:
+        _restore_desk(previous)
+    for path in tmp_path.iterdir():
+        assert path.name == "in.pdf"
+
+
+def test_unknown_module_is_rejected():
+    from ap_core.production_desk import DeskError, require_module
+
+    try:
+        require_module(EVAL_KEY, "not_a_module")
+    except DeskError as exc:
+        assert exc.kind == "Entitlement"
+        assert "not_a_module" in exc.message
+    else:
+        raise AssertionError("unknown module was accepted")
+
+
+def test_four_operations_match_reports_and_digests(tmp_path):
+    source = tmp_path / "in.pdf"
+    _blank_pdf(source)
+    image = tmp_path / "scan.pdf"
+    _image_pdf(image)
+    labeled = tmp_path / "labeled.pdf"
+    _labeled_pdf(labeled)
+    previous = _force_local_desk()
+    try:
+        scrub_out = tmp_path / "scrub.pdf"
+        scrub_report = tmp_path / "scrub.json"
+        scrub_args = [
+            "scrub",
+            "--key",
+            EVAL_KEY,
+            "--input",
+            str(source),
+            "--output",
+            str(scrub_out),
+            "--report",
+            str(scrub_report),
+        ]
+        first, second = _run_twice(scrub_args)
+        assert first.returncode == 0, first.stderr
+        assert second.returncode == 0, second.stderr
+        scrub = json.loads(scrub_report.read_text(encoding="utf-8"))
+        assert set(scrub) == {"input_sha256", "output_sha256", "stripped_fields", "summary"}
+        assert scrub["input_sha256"] == _sha256_file(source)
+        assert scrub["output_sha256"] == _sha256_file(scrub_out)
+        assert first.stdout == second.stdout
+
+        stamp_out = tmp_path / "stamp.pdf"
+        manifest = tmp_path / "index.json"
+        stamp_args = [
+            "bates",
+            "--key",
+            EVAL_KEY,
+            "--input",
+            str(source),
+            "--output",
+            str(stamp_out),
+            "--prefix",
+            "PROD",
+            "--start",
+            "7",
+            "--padding",
+            "4",
+            "--manifest",
+            str(manifest),
+        ]
+        stamped, stamped_again = _run_twice(stamp_args)
+        assert stamped.returncode == 0, stamped.stderr
+        assert stamped_again.returncode == 0, stamped_again.stderr
+        manifest_body = json.loads(manifest.read_text(encoding="utf-8"))
+        row = manifest_body["rows"][0]
+        assert row["input_sha256"] == _sha256_file(source)
+        assert row["output_sha256"] == _sha256_file(stamp_out)
+        assert stamped.stdout == stamped_again.stdout
+        assert len(manifest_body["manifest_sha256"]) == 64
+
+        preflight_report = tmp_path / "preflight.json"
+        preflight_args = [
+            "preflight",
+            "--key",
+            EVAL_KEY,
+            "--input",
+            str(source),
+            "--report",
+            str(preflight_report),
+        ]
+        preflight, preflight_again = _run_twice(preflight_args)
+        assert preflight.returncode == 0, preflight.stderr
+        assert preflight.stdout == preflight_again.stdout
+        preflight_body = json.loads(preflight_report.read_text(encoding="utf-8"))
+        assert set(preflight_body) == {
+            "document_label",
+            "input_sha256",
+            "page_count",
+            "has_text_layer",
+            "needs_ocr",
+            "notes",
+            "pages",
+            "findings",
+            "summary",
+        }
+        assert preflight_body["input_sha256"] == _sha256_file(source)
+        assert preflight_body["needs_ocr"] is False
+        assert preflight_body["findings"][0]["kind"] == "structure"
+        assert preflight_body["findings"][1] == {
+            "scope": "document",
+            "kind": "encryption",
+            "detail": "none",
+        }
+        assert {item["kind"] for item in preflight_body["findings"]} >= {"structure", "encryption", "page", "font", "margin"}
+
+        image_report = tmp_path / "image-preflight.json"
+        image_preflight = run_cli(
+            ["preflight", "--key", EVAL_KEY, "--input", str(image), "--report", str(image_report)]
+        )
+        assert image_preflight.returncode == 0, image_preflight.stderr
+        image_body = json.loads(image_report.read_text(encoding="utf-8"))
+        assert image_body["needs_ocr"] is True
+        assert image_body["pages"][0]["image_count"] >= 1
+
+        ocr_plain = run_cli(
+            [
+                "ocr",
+                "--key",
+                EVAL_KEY,
+                "--input",
+                str(source),
+                "--output",
+                str(tmp_path / "ocr-plain.pdf"),
+                "--report",
+                str(tmp_path / "ocr-plain.json"),
+            ]
+        )
+        assert ocr_plain.returncode == 0, ocr_plain.stderr
+        plain_body = json.loads((tmp_path / "ocr-plain.json").read_text(encoding="utf-8"))
+        assert plain_body["pages_recognized"] == 0
+        assert plain_body["output_sha256"] == _sha256_file(tmp_path / "ocr-plain.pdf")
+        assert plain_body["output_sha256"] == plain_body["input_sha256"]
+        assert plain_body["network_calls"] == 0
+        assert plain_body["engine_name"] == "local"
+        assert plain_body["engine_mode"] == "offline"
+
+        refused = run_cli(
+            [
+                "ocr",
+                "--key",
+                EVAL_KEY,
+                "--input",
+                str(source),
+                "--output",
+                str(tmp_path / "ocr-refused.pdf"),
+                "--text",
+                "1:Hello",
+            ]
+        )
+        assert refused.returncode == 1
+        assert "does not need OCR" in refused.stderr
+        assert not (tmp_path / "ocr-refused.pdf").exists()
+
+        ocr_out = tmp_path / "ocr.pdf"
+        ocr_report = tmp_path / "ocr.json"
+        ocr_args = [
+            "ocr",
+            "--key",
+            EVAL_KEY,
+            "--input",
+            str(image),
+            "--output",
+            str(ocr_out),
+            "--text",
+            "1:Hello",
+            "--report",
+            str(ocr_report),
+        ]
+        ocr, ocr_again = _run_twice(ocr_args)
+        assert ocr.returncode == 0, ocr.stderr
+        assert ocr.stdout == ocr_again.stdout
+        ocr_body = json.loads(ocr_report.read_text(encoding="utf-8"))
+        assert set(ocr_body) == {
+            "input_sha256",
+            "output_sha256",
+            "pages_recognized",
+            "text_char_count",
+            "extracted_text",
+            "engine_name",
+            "engine_mode",
+            "network_calls",
+            "detail",
+        }
+        assert ocr_body["input_sha256"] == _sha256_file(image)
+        assert ocr_body["output_sha256"] == _sha256_file(ocr_out)
+        assert ocr_body["pages_recognized"] == 1
+        assert ocr_body["extracted_text"] == "Hello"
+        assert ocr_body["text_char_count"] == 5
+
+        redact_out = tmp_path / "redact.pdf"
+        cert = tmp_path / "cert.pdf"
+        redact_report = tmp_path / "redact.json"
+        redact_args = [
+            "redact",
+            "--key",
+            EVAL_KEY,
+            "--input",
+            str(labeled),
+            "--output",
+            str(redact_out),
+            "--cert",
+            str(cert),
+            "--reason",
+            "Privilege",
+            "--box",
+            "1,60,80,220,50",
+            "--report",
+            str(redact_report),
+        ]
+        redacted, redacted_again = _run_twice(redact_args)
+        assert redacted.returncode == 0, redacted.stderr
+        assert redacted.stdout == redacted_again.stdout
+        attestation = json.loads(redact_report.read_text(encoding="utf-8"))
+        assert set(attestation) == {"payload", "signature_hex"}
+        payload = attestation["payload"]
+        assert set(payload) == {
+            "algorithm",
+            "seat",
+            "input_sha256",
+            "output_sha256",
+            "redaction_count",
+            "box_pages",
+            "reason",
+            "boxes",
+        }
+        assert payload["algorithm"] == "Ed25519"
+        assert payload["input_sha256"] == _sha256_file(labeled)
+        assert payload["output_sha256"] == _sha256_file(redact_out)
+        assert payload["reason"] == "Privilege"
+        from ap_core.production_desk import verify_certificate_pdf
+
+        verified = verify_certificate_pdf(cert.read_bytes(), redact_out.read_bytes())
+        assert verified["detail"] == "Signature matches."
+        assert verified["signature_checked"] is True
+        import pikepdf
+
+        shown = []
+        with pikepdf.open(redact_out) as pdf:
+            for instruction in pikepdf.parse_content_stream(pdf.pages[0]):
+                for operand in instruction.operands:
+                    if isinstance(operand, pikepdf.String):
+                        shown.append(bytes(operand))
+        blob = b"".join(shown)
+        assert b"SECRET-TOKEN" not in blob
+        assert b"KEEP-THIS" in blob
+        tampered = verify_certificate_pdf(cert.read_bytes(), b"not-the-file")
+        assert tampered["detail"] == "Redacted file hash does not match the certificate."
+    finally:
+        _restore_desk(previous)
+
+
+def test_binary_route_forwards_desk_flags(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    from ap_core import production_desk as desk
+
+    binary = tmp_path / "ap-desktop-slint.exe"
+    binary.write_bytes(b"MZ")
+    calls = []
+
+    def fake_run(cmd):
+        calls.append(list(cmd))
+        return Namespace(returncode=0)
+
+    monkeypatch.setenv("AP_PRODUCTION_DESK_BIN", str(binary))
+    monkeypatch.setattr(desk.subprocess, "run", fake_run)
+    args = Namespace(
+        operation="redact",
+        key=EVAL_KEY,
+        input="in.pdf",
+        output_file="out.pdf",
+        report="report.json",
+        cert="cert.pdf",
+        reason="Privilege",
+        box=["1,10,20,30,40"],
+        text=None,
+        prefix="",
+        padding=4,
+        start=None,
+        suffix=None,
+        pages=None,
+        source=None,
+        manifest=None,
+    )
+    assert desk.run_namespace(args) == 0
+    cmd = calls[0]
+    assert Path(cmd[0]) == binary
+    assert cmd[1:3] == ["production-desk", "redact"]
+    assert "--key" in cmd and "--box" in cmd and "--cert" in cmd and "--report" in cmd
+    assert EVAL_KEY in cmd
 
 
 def test_portal_headers_and_purchase_links():
