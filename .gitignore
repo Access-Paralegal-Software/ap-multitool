@@ -36,3 +36,7 @@ apps/landing/node_modules/
 
 # Native debug symbols from local builds
 *.pdb
+
+# Wrangler local cache and temp
+.wrangler/cache/
+.wrangler/tmp/
