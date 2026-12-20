@@ -136,6 +136,29 @@ impl LicenseManager {
         }
     }
 
+    /// Return the cached license key when the local cache verifies.
+    ///
+    /// A missing, unreadable, changed, or invalid cache returns the same
+    /// messages as verify_offline. Callers write files only after this returns.
+    pub fn cached_offline_key(&self) -> Result<String, String> {
+        if !self.cache_path.exists() {
+            return Err("No license key on this computer.".to_string());
+        }
+
+        let content = fs::read_to_string(&self.cache_path)
+            .map_err(|_| "License file could not be read.".to_string())?;
+        let cache: LicenseCache = serde_json::from_str(&content)
+            .map_err(|_| "License file could not be read.".to_string())?;
+
+        let expected_sig = Self::compute_signature(&cache.key, &cache.cached_at);
+        if expected_sig != cache.signature {
+            return Err("License file was changed.".to_string());
+        }
+
+        validate_offline_key(&cache.key)?;
+        Ok(cache.key)
+    }
+
     pub fn activate_offline_key(&self, key: &str) -> Result<String, String> {
         let claims = validate_offline_key(key)?;
         let stored_key = normalize_key_text(key);

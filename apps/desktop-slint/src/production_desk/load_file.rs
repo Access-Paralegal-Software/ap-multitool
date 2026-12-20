@@ -1113,3 +1113,163 @@ pub fn read_opt(path: &str) -> Result<OptFile, DeskError> {
         .map_err(|err| DeskError::Invalid(format!("Could not read the OPT file: {err}")))?;
     parse_opt(&bytes)
 }
+
+/// Plain-text summary for the desktop workbench status panel.
+pub fn summarize_validation_report(report: &LoadFileReport) -> String {
+    let error_count = report.issues.len();
+    let warning_count = 0;
+    let bates_count = report
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == "bates_gap" || issue.kind == "bates_duplicate")
+        .count();
+    let opt_count = report
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == "opt_break")
+        .count();
+    let path_count = report
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == "missing_path")
+        .count();
+    let headline = if report.ok {
+        "Load file validation passed.".to_string()
+    } else {
+        format!("Load file validation found {error_count} issue(s).")
+    };
+    let mut lines = vec![
+        headline,
+        format!(
+            "DAT rows: {}. OPT rows: {}.",
+            report.dat_rows, report.opt_rows
+        ),
+        format!("Errors: {error_count}. Warnings: {warning_count}."),
+        format!("Bates findings: {bates_count}."),
+        format!("OPT findings: {opt_count}."),
+        format!("Disk path findings: {path_count}."),
+    ];
+    for issue in report.issues.iter().take(8) {
+        match issue.row {
+            Some(row) => lines.push(format!("Row {row}: {}", issue.detail)),
+            None => lines.push(issue.detail.clone()),
+        }
+    }
+    if report.issues.len() > 8 {
+        lines.push(format!(
+            "{} more issue(s) are in the JSON report.",
+            report.issues.len() - 8
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Pretty JSON bytes for a validation report.
+pub fn validation_report_json(report: &LoadFileReport) -> Result<Vec<u8>, DeskError> {
+    let body = serde_json::to_string_pretty(report)
+        .map_err(|err| DeskError::Invalid(format!("Could not encode the report: {err}")))?;
+    Ok(format!("{body}\n").into_bytes())
+}
+
+/// Convert a DAT file to JSONL or RFC 4180 CSV and write the output locally.
+pub fn convert_dat_to_path(dat_path: &str, format: &str, out_path: &str) -> Result<String, DeskError> {
+    if dat_path.trim().is_empty() {
+        return Err(DeskError::Invalid("Pick a DAT file.".to_string()));
+    }
+    if out_path.trim().is_empty() {
+        return Err(DeskError::Invalid("Pick an output path.".to_string()));
+    }
+    if paths_match_local(dat_path, out_path) {
+        return Err(DeskError::Invalid(
+            "DAT and output must be different files.".to_string(),
+        ));
+    }
+    let dat = read_dat(dat_path)?;
+    let normalized = format.trim().to_ascii_lowercase();
+    let bytes = match normalized.as_str() {
+        "jsonl" => to_jsonl(&dat)?,
+        "csv" | "rfc 4180" | "rfc4180" => to_rfc4180_csv(&dat)?,
+        _ => {
+            return Err(DeskError::Invalid(
+                "Format must be JSONL or CSV.".to_string(),
+            ))
+        }
+    };
+    write_converted(out_path, &bytes)?;
+    Ok(format!("Wrote {normalized} output."))
+}
+
+/// Read a production manifest, emit DAT and OPT, and write both files into a folder.
+///
+/// A missing or invalid license key returns before any output file is created.
+pub fn emit_manifest_to_folder(
+    manifest_path: &str,
+    volume: &str,
+    out_folder: &str,
+    license_key: &str,
+) -> Result<String, DeskError> {
+    if license_key.trim().is_empty() {
+        return Err(DeskError::Entitlement(
+            "No license key on this computer.".to_string(),
+        ));
+    }
+    super::require_module(license_key, licensing::MODULE_LOAD_FILE)?;
+    if manifest_path.trim().is_empty() {
+        return Err(DeskError::Invalid(
+            "Pick a production manifest JSON file.".to_string(),
+        ));
+    }
+    let volume_name = if volume.trim().is_empty() {
+        "VOL001"
+    } else {
+        volume.trim()
+    };
+    if volume_name.contains(['/', '\\', ':']) {
+        return Err(DeskError::Invalid(
+            "Volume name must be a file name.".to_string(),
+        ));
+    }
+    if out_folder.trim().is_empty() {
+        return Err(DeskError::Invalid("Pick an output folder.".to_string()));
+    }
+    let manifest_text = fs::read_to_string(manifest_path)
+        .map_err(|err| DeskError::Invalid(format!("Could not read the manifest file: {err}")))?;
+    let manifest: ProductionManifest = serde_json::from_str(&manifest_text)
+        .map_err(|err| DeskError::Invalid(format!("Could not read the manifest: {err}")))?;
+    let emitted = emit_from_manifest(&manifest, volume_name, license_key)?;
+    let folder = Path::new(out_folder);
+    let dat_path = folder.join(format!("{volume_name}.dat"));
+    let opt_path = folder.join(format!("{volume_name}.opt"));
+    let dat_text = dat_path.to_string_lossy().to_string();
+    let opt_text = opt_path.to_string_lossy().to_string();
+    if paths_match_local(&dat_text, &opt_text) {
+        return Err(DeskError::Invalid(
+            "DAT output and OPT output must be different files.".to_string(),
+        ));
+    }
+    super::commit_local_bytes(&dat_text, &emitted.dat_bytes, &emitted.dat_bytes)?;
+    if let Err(err) = super::commit_local_bytes(&opt_text, &emitted.opt_bytes, &emitted.opt_bytes) {
+        let _ = fs::remove_file(&dat_path);
+        return Err(err);
+    }
+    Ok(format!(
+        "Wrote {} and {}.",
+        dat_path.display(),
+        opt_path.display()
+    ))
+}
+
+fn paths_match_local(left: &str, right: &str) -> bool {
+    path_key_local(left) == path_key_local(right)
+}
+
+fn path_key_local(path: &str) -> String {
+    let mut parts = Vec::new();
+    for segment in path.split(['\\', '/']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        parts.push(segment.to_ascii_lowercase());
+    }
+    parts.join("/")
+}

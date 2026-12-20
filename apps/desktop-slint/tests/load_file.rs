@@ -9,9 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ap_desktop_slint::production_desk::bates_stamp::{
     stamp_set, BatesConfig, ProductionManifest, StampSource,
 };
+use ap_desktop_slint::licensing::LicenseManager;
 use ap_desktop_slint::production_desk::load_file::{
-    decode_load_file_bytes, emit_from_manifest, parse_dat, parse_jsonl, parse_opt,
-    parse_rfc4180_csv, to_jsonl, to_rfc4180_csv, validate_load_files, DatDelimiters,
+    convert_dat_to_path, decode_load_file_bytes, emit_from_manifest, emit_manifest_to_folder,
+    parse_dat, parse_jsonl, parse_opt, parse_rfc4180_csv, summarize_validation_report, to_jsonl,
+    to_rfc4180_csv, validate_load_files, validation_report_json, DatDelimiters, LoadFileReport,
 };
 use ap_desktop_slint::production_desk::run_offline;
 use lopdf::{Dictionary, Document, Object};
@@ -507,5 +509,143 @@ fn emit_from_manifest_and_cli_respect_the_load_file_key() {
     let loaded: ProductionManifest =
         serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
     assert_eq!(loaded.rows[0].bates_start, "ABC001");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workbench_helpers_summarize_convert_and_emit_locally() {
+    let delimiters = DatDelimiters::default();
+    let dat = parse_dat(
+        concordance_dat(
+            &[
+                vec!["BEGNO", "ENDNO"],
+                vec!["ABC001", "ABC001"],
+                vec!["ABC003", "ABC003"],
+            ],
+            delimiters,
+        )
+        .as_bytes(),
+    )
+    .expect("gap dat");
+    let report = validate_load_files(&dat, None, None);
+    let summary = summarize_validation_report(&report);
+    assert!(summary.contains("DAT rows: 2. OPT rows: 0."));
+    assert!(summary.contains("Errors:"));
+    assert!(summary.contains("Warnings: 0."));
+    assert!(summary.contains("Bates findings:"));
+    assert!(summary.contains("OPT findings: 0."));
+    assert!(summary.contains("Disk path findings: 0."));
+    let json = validation_report_json(&report).expect("report json");
+    let decoded: LoadFileReport = serde_json::from_slice(&json).expect("decode report");
+    assert_eq!(decoded.dat_rows, 2);
+    assert!(!decoded.ok);
+
+    let dir = temp_dir("workbench");
+    let dat_path = dir.join("in.dat");
+    let jsonl_path = dir.join("out.jsonl");
+    let csv_path = dir.join("out.csv");
+    fs::write(
+        &dat_path,
+        concordance_dat(
+            &[vec!["BEGDOC", "NOTE"], vec!["ABC001", "He said \"hold\""]],
+            delimiters,
+        ),
+    )
+    .unwrap();
+    convert_dat_to_path(
+        dat_path.to_str().unwrap(),
+        "JSONL",
+        jsonl_path.to_str().unwrap(),
+    )
+    .expect("convert jsonl");
+    convert_dat_to_path(
+        dat_path.to_str().unwrap(),
+        "CSV",
+        csv_path.to_str().unwrap(),
+    )
+    .expect("convert csv");
+    let written_jsonl = parse_jsonl(&fs::read(&jsonl_path).unwrap()).expect("written jsonl");
+    let written_csv = parse_rfc4180_csv(&fs::read(&csv_path).unwrap()).expect("written csv");
+    assert_eq!(written_csv.rows[0][1], "He said \"hold\"");
+    assert_eq!(
+        written_jsonl
+            .headers
+            .iter()
+            .position(|header| header == "NOTE")
+            .map(|index| written_jsonl.rows[0][index].as_str()),
+        Some("He said \"hold\"")
+    );
+
+    let input_path = dir.join("motion.pdf");
+    let output_path = dir.join("stamped.pdf");
+    let manifest_path = dir.join("index.json");
+    let emit_dir = dir.join("emit");
+    fs::create_dir_all(&emit_dir).unwrap();
+    let input = sample_pdf();
+    fs::write(&input_path, &input).unwrap();
+    let set = stamp_set(
+        &[StampSource {
+            source_name: "motion.pdf",
+            output_path: output_path.to_str().unwrap(),
+            bytes: &input,
+            page_range: None,
+        }],
+        EVAL_KEY_UNEXPIRED,
+        BatesConfig {
+            prefix: "ABC".to_string(),
+            start_number: 1,
+            padding: 3,
+            suffix: String::new(),
+        },
+    )
+    .expect("stamp set");
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&set.manifest).unwrap(),
+    )
+    .unwrap();
+
+    let denied = emit_manifest_to_folder(
+        manifest_path.to_str().unwrap(),
+        "VOL001",
+        emit_dir.to_str().unwrap(),
+        "not-a-key",
+    )
+    .unwrap_err();
+    assert_eq!(denied.to_string(), "License key is not valid.");
+    assert!(!emit_dir.join("VOL001.dat").exists());
+    assert!(!emit_dir.join("VOL001.opt").exists());
+
+    let missing = emit_manifest_to_folder(
+        manifest_path.to_str().unwrap(),
+        "VOL001",
+        emit_dir.to_str().unwrap(),
+        "",
+    )
+    .unwrap_err();
+    assert_eq!(missing.to_string(), "No license key on this computer.");
+    assert!(!emit_dir.join("VOL001.dat").exists());
+    assert!(!emit_dir.join("VOL001.opt").exists());
+
+    emit_manifest_to_folder(
+        manifest_path.to_str().unwrap(),
+        "VOL001",
+        emit_dir.to_str().unwrap(),
+        EVAL_KEY_UNEXPIRED,
+    )
+    .expect("emit folder");
+    assert!(emit_dir.join("VOL001.dat").exists());
+    assert!(emit_dir.join("VOL001.opt").exists());
+
+    let cache_path = dir.join("license.json");
+    let mgr = LicenseManager::with_cache(cache_path);
+    assert_eq!(
+        mgr.cached_offline_key().unwrap_err(),
+        "No license key on this computer."
+    );
+    mgr.activate_offline_key(EVAL_KEY_UNEXPIRED)
+        .expect("activate");
+    let stored = mgr.cached_offline_key().expect("cached key");
+    assert!(!stored.is_empty());
     let _ = fs::remove_dir_all(&dir);
 }

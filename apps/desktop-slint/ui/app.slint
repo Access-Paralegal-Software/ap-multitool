@@ -10,8 +10,8 @@ export struct QueueItem {
 
 export component AppWindow inherits Window {
     title: "Access Paralegal // Legal Desktop Workstation v1.0.1";
-    min-width: 1120px;
-    min-height: 760px;
+    min-width: 1280px;
+    min-height: 820px;
     background: #090c10;
     default-font-family: "Segoe UI";
 
@@ -42,6 +42,19 @@ export component AppWindow inherits Window {
     in-out property <string> activation-key-input: "";
     in-out property <string> activation-feedback: "";
 
+    // Load File Workbench Properties
+    in-out property <string> load-validate-dat-path: "";
+    in-out property <string> load-validate-opt-path: "";
+    in-out property <string> load-validate-root-path: "";
+    in-out property <string> load-validate-summary: "Pick a DAT file to validate.";
+    in-out property <bool> load-validate-has-report: false;
+    in-out property <string> load-convert-dat-path: "";
+    in-out property <string> load-convert-format: "JSONL";
+    in-out property <string> load-convert-out-path: "";
+    in-out property <string> load-emit-manifest-path: "";
+    in-out property <string> load-emit-volume: "VOL001";
+    in-out property <string> load-emit-folder-path: "";
+
     callback add-files-clicked();
     callback clear-queue-clicked();
     callback execute-batch-processing();
@@ -50,6 +63,17 @@ export component AppWindow inherits Window {
     callback license-clicked();
     callback submit-activation-key(string);
     callback open-purchase-page();
+    callback load-pick-validate-dat();
+    callback load-pick-validate-opt();
+    callback load-pick-validate-root();
+    callback load-run-validate();
+    callback load-save-report();
+    callback load-pick-convert-dat();
+    callback load-pick-convert-out();
+    callback load-run-convert();
+    callback load-pick-emit-manifest();
+    callback load-pick-emit-folder();
+    callback load-run-emit();
 
     // MAIN WORKSTATION VIEWPORT
     VerticalBox {
@@ -127,8 +151,8 @@ export component AppWindow inherits Window {
                         TouchArea {
                             clicked => { root.active-tab = 0; }
                             HorizontalLayout {
-                                padding-left: 18px;
-                                padding-right: 18px;
+                                padding-left: 14px;
+                                padding-right: 14px;
                                 alignment: center;
                                 Text {
                                     text: "Discovery & Bates Stamping";
@@ -150,14 +174,37 @@ export component AppWindow inherits Window {
                         TouchArea {
                             clicked => { root.active-tab = 1; }
                             HorizontalLayout {
-                                padding-left: 18px;
-                                padding-right: 18px;
+                                padding-left: 14px;
+                                padding-right: 14px;
                                 alignment: center;
                                 Text {
                                     text: "Pleading Formatter (Doc-Chameleon)";
                                     color: root.active-tab == 1 ? #ffffff : #8a9bb0;
                                     font-size: 12px;
                                     font-weight: root.active-tab == 1 ? 700 : 500;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        background: root.active-tab == 2 ? #1c2738 : transparent;
+                        border-radius: 6px;
+                        border-width: root.active-tab == 2 ? 1px : 0px;
+                        border-color: root.active-tab == 2 ? #5cb85c : transparent;
+
+                        TouchArea {
+                            clicked => { root.active-tab = 2; }
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                alignment: center;
+                                Text {
+                                    text: "Load File Workbench";
+                                    color: root.active-tab == 2 ? #ffffff : #8a9bb0;
+                                    font-size: 12px;
+                                    font-weight: root.active-tab == 2 ? 700 : 500;
                                     vertical-alignment: center;
                                 }
                             }
@@ -617,6 +664,339 @@ export component AppWindow inherits Window {
                     }
 
                     Rectangle { vertical-stretch: 1; }
+                }
+            }
+        }
+
+        // TAB 2: LOAD FILE WORKBENCH
+        if root.active-tab == 2: HorizontalLayout {
+            spacing: 18px;
+
+            Rectangle {
+                horizontal-stretch: 4;
+                background: #111622;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: #1e283a;
+
+                VerticalBox {
+                    padding: 18px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "VALIDATE LOAD FILES";
+                        font-size: 11px;
+                        font-weight: 800;
+                        color: #5cb85c;
+                        letter-spacing: 1.0px;
+                    }
+
+                    Text { text: "DAT file"; color: #94a3b8; font-size: 12px; }
+                    Text {
+                        text: root.load-validate-dat-path == "" ? "No DAT file selected." : root.load-validate-dat-path;
+                        color: #f1f5f9;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        height: 34px;
+                        background: #16202e;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #2b3e58;
+                        TouchArea {
+                            clicked => { root.load-pick-validate-dat(); }
+                            HorizontalLayout {
+                                alignment: center;
+                                Text { text: "Pick DAT file"; color: #ffffff; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                            }
+                        }
+                    }
+
+                    Text { text: "OPT file, optional"; color: #94a3b8; font-size: 12px; }
+                    Text {
+                        text: root.load-validate-opt-path == "" ? "No OPT file selected." : root.load-validate-opt-path;
+                        color: #f1f5f9;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        height: 34px;
+                        background: #16202e;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #2b3e58;
+                        TouchArea {
+                            clicked => { root.load-pick-validate-opt(); }
+                            HorizontalLayout {
+                                alignment: center;
+                                Text { text: "Pick OPT file"; color: #ffffff; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                            }
+                        }
+                    }
+
+                    Text { text: "Production root folder, optional"; color: #94a3b8; font-size: 12px; }
+                    Text {
+                        text: root.load-validate-root-path == "" ? "No production root selected." : root.load-validate-root-path;
+                        color: #f1f5f9;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        height: 34px;
+                        background: #16202e;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #2b3e58;
+                        TouchArea {
+                            clicked => { root.load-pick-validate-root(); }
+                            HorizontalLayout {
+                                alignment: center;
+                                Text { text: "Pick production root"; color: #ffffff; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                            }
+                        }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    Rectangle {
+                        height: 40px;
+                        background: #18281d;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #2b5735;
+                        TouchArea {
+                            clicked => { root.load-run-validate(); }
+                            HorizontalLayout {
+                                alignment: center;
+                                Text { text: "RUN VALIDATE"; color: #5cb85c; font-size: 12px; font-weight: 800; vertical-alignment: center; }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 34px;
+                        background: root.load-validate-has-report ? #16202e : #111722;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #2b3e58;
+                        TouchArea {
+                            clicked => { root.load-save-report(); }
+                            HorizontalLayout {
+                                alignment: center;
+                                Text { text: "Save JSON report"; color: #ffffff; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 4;
+                background: #111622;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: #1e283a;
+
+                VerticalBox {
+                    padding: 18px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "CONVERT DAT FILE";
+                        font-size: 11px;
+                        font-weight: 800;
+                        color: #5cb85c;
+                        letter-spacing: 1.0px;
+                    }
+
+                    Text { text: "DAT file"; color: #94a3b8; font-size: 12px; }
+                    Text {
+                        text: root.load-convert-dat-path == "" ? "No DAT file selected." : root.load-convert-dat-path;
+                        color: #f1f5f9;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        height: 34px;
+                        background: #16202e;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #2b3e58;
+                        TouchArea {
+                            clicked => { root.load-pick-convert-dat(); }
+                            HorizontalLayout {
+                                alignment: center;
+                                Text { text: "Pick DAT file"; color: #ffffff; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                            }
+                        }
+                    }
+
+                    Text { text: "Output format"; color: #94a3b8; font-size: 12px; }
+                    ComboBox {
+                        model: ["JSONL", "CSV"];
+                        current-value <=> root.load-convert-format;
+                    }
+
+                    Text { text: "Output path"; color: #94a3b8; font-size: 12px; }
+                    Text {
+                        text: root.load-convert-out-path == "" ? "No output path selected." : root.load-convert-out-path;
+                        color: #f1f5f9;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        height: 34px;
+                        background: #16202e;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #2b3e58;
+                        TouchArea {
+                            clicked => { root.load-pick-convert-out(); }
+                            HorizontalLayout {
+                                alignment: center;
+                                Text { text: "Pick output path"; color: #ffffff; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                            }
+                        }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    Rectangle {
+                        height: 40px;
+                        background: #18281d;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #2b5735;
+                        TouchArea {
+                            clicked => { root.load-run-convert(); }
+                            HorizontalLayout {
+                                alignment: center;
+                                Text { text: "RUN CONVERT"; color: #5cb85c; font-size: 12px; font-weight: 800; vertical-alignment: center; }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: #1e283a; }
+
+                    Text {
+                        text: "EMIT FROM MANIFEST";
+                        font-size: 11px;
+                        font-weight: 800;
+                        color: #5cb85c;
+                        letter-spacing: 1.0px;
+                    }
+
+                    Text {
+                        text: "Emit needs a local license key with the load_file module.";
+                        color: #64748b;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+
+                    Text { text: "Production manifest JSON"; color: #94a3b8; font-size: 12px; }
+                    Text {
+                        text: root.load-emit-manifest-path == "" ? "No manifest selected." : root.load-emit-manifest-path;
+                        color: #f1f5f9;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        height: 34px;
+                        background: #16202e;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #2b3e58;
+                        TouchArea {
+                            clicked => { root.load-pick-emit-manifest(); }
+                            HorizontalLayout {
+                                alignment: center;
+                                Text { text: "Pick manifest JSON"; color: #ffffff; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        Text { text: "Volume:"; color: #94a3b8; width: 70px; vertical-alignment: center; font-size: 12px; }
+                        LineEdit { text <=> root.load-emit-volume; }
+                    }
+
+                    Text { text: "Output folder"; color: #94a3b8; font-size: 12px; }
+                    Text {
+                        text: root.load-emit-folder-path == "" ? "No output folder selected." : root.load-emit-folder-path;
+                        color: #f1f5f9;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        height: 34px;
+                        background: #16202e;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #2b3e58;
+                        TouchArea {
+                            clicked => { root.load-pick-emit-folder(); }
+                            HorizontalLayout {
+                                alignment: center;
+                                Text { text: "Pick output folder"; color: #ffffff; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 40px;
+                        background: #18281d;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #2b5735;
+                        TouchArea {
+                            clicked => { root.load-run-emit(); }
+                            HorizontalLayout {
+                                alignment: center;
+                                Text { text: "RUN EMIT"; color: #5cb85c; font-size: 12px; font-weight: 800; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 4;
+                background: #111622;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: #1e283a;
+
+                VerticalBox {
+                    padding: 18px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "VALIDATION SUMMARY";
+                        font-size: 11px;
+                        font-weight: 800;
+                        color: #ffffff;
+                        letter-spacing: 1.0px;
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: #0a0e17;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #17202e;
+
+                        VerticalBox {
+                            padding: 14px;
+                            Text {
+                                text: root.load-validate-summary;
+                                color: #cbd5e1;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
                 }
             }
         }
