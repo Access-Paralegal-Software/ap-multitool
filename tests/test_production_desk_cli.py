@@ -709,6 +709,214 @@ def test_binary_route_forwards_desk_flags(tmp_path, monkeypatch):
     assert EVAL_KEY in cmd
 
 
+def _concordance_dat(rows: list[list[str]]) -> bytes:
+    lines = []
+    for row in rows:
+        fields = []
+        for field in row:
+            escaped = field.replace("\u00fe", "\u00fe\u00fe")
+            fields.append("\u00fe" + escaped + "\u00fe")
+        lines.append("\u0014".join(fields) + "\u00ae\r\n")
+    return "".join(lines).encode("utf-8")
+
+
+def test_loadfile_help_lists_rust_flags():
+    expected = {
+        "validate": ("--dat", "--opt", "--root", "--report"),
+        "convert": ("--dat", "--format", "--out"),
+        "emit": ("--manifest", "--volume", "--out-dat", "--out-opt", "--key"),
+    }
+    top = run_cli(["loadfile", "--help"])
+    assert top.returncode == 0, top.stderr
+    for command in expected:
+        assert command in top.stdout
+    for command, flags in expected.items():
+        res = run_cli(["loadfile", command, "--help"])
+        assert res.returncode == 0, res.stderr
+        for flag in flags:
+            assert flag in res.stdout
+        assert "\u2014" not in res.stdout
+
+
+def test_loadfile_validate_and_convert(tmp_path):
+    dat_path = tmp_path / "VOL001.dat"
+    dat_path.write_bytes(
+        _concordance_dat(
+            [
+                ["BEGDOC", "ENDDOC", "NOTE"],
+                ["ABC001", "ABC001", "He said \"hold\""],
+                ["ABC002", "ABC002", "plain, value"],
+            ]
+        )
+    )
+    report = tmp_path / "loadfile.json"
+    jsonl_path = tmp_path / "VOL001.jsonl"
+    csv_path = tmp_path / "VOL001.csv"
+    previous = _force_local_desk()
+    try:
+        validated = run_cli(
+            ["loadfile", "validate", "--dat", str(dat_path), "--report", str(report)]
+        )
+        jsonl = run_cli(
+            [
+                "loadfile",
+                "convert",
+                "--dat",
+                str(dat_path),
+                "--format",
+                "jsonl",
+                "--out",
+                str(jsonl_path),
+            ]
+        )
+        csv_out = run_cli(
+            [
+                "loadfile",
+                "convert",
+                "--dat",
+                str(dat_path),
+                "--format",
+                "csv",
+                "--out",
+                str(csv_path),
+            ]
+        )
+    finally:
+        _restore_desk(previous)
+    assert validated.returncode == 0, validated.stderr
+    assert "Load file validation passed." in validated.stdout
+    body = json.loads(report.read_text(encoding="utf-8"))
+    assert body["ok"] is True
+    assert body["dat_rows"] == 2
+    assert body["opt_rows"] == 0
+    assert body["issues"] == []
+    assert jsonl.returncode == 0, jsonl.stderr
+    jsonl_rows = [
+        json.loads(line)
+        for line in jsonl_path.read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+    assert jsonl_rows[0]["BEGDOC"] == "ABC001"
+    assert jsonl_rows[0]["NOTE"] == 'He said "hold"'
+    assert csv_out.returncode == 0, csv_out.stderr
+    csv_text = csv_path.read_text(encoding="utf-8")
+    assert "BEGDOC,ENDDOC,NOTE" in csv_text
+    assert '"He said ""hold"""' in csv_text
+    assert '"plain, value"' in csv_text
+
+
+def test_loadfile_emit_valid_key_and_invalid_key(tmp_path):
+    source = tmp_path / "in.pdf"
+    _blank_pdf(source)
+    stamped = tmp_path / "stamped.pdf"
+    manifest = tmp_path / "index.json"
+    dat_path = tmp_path / "VOL001.dat"
+    opt_path = tmp_path / "VOL001.opt"
+    bad_dat = tmp_path / "bad.dat"
+    bad_opt = tmp_path / "bad.opt"
+    previous = _force_local_desk()
+    try:
+        stamped_res = run_cli(
+            [
+                "bates",
+                "--key",
+                EVAL_KEY,
+                "--input",
+                str(source),
+                "--output",
+                str(stamped),
+                "--prefix",
+                "ABC",
+                "--start",
+                "1",
+                "--padding",
+                "3",
+                "--manifest",
+                str(manifest),
+            ]
+        )
+        denied = run_cli(
+            [
+                "loadfile",
+                "emit",
+                "--manifest",
+                str(manifest),
+                "--volume",
+                "VOL001",
+                "--out-dat",
+                str(bad_dat),
+                "--out-opt",
+                str(bad_opt),
+                "--key",
+                "not-a-key",
+            ]
+        )
+        emitted = run_cli(
+            [
+                "loadfile",
+                "emit",
+                "--manifest",
+                str(manifest),
+                "--volume",
+                "VOL001",
+                "--out-dat",
+                str(dat_path),
+                "--out-opt",
+                str(opt_path),
+                "--key",
+                EVAL_KEY,
+            ]
+        )
+    finally:
+        _restore_desk(previous)
+    assert stamped_res.returncode == 0, stamped_res.stderr
+    assert denied.returncode == 1
+    assert "License key is not valid." in denied.stderr
+    assert "not-a-key" not in denied.stdout
+    assert not bad_dat.exists()
+    assert not bad_opt.exists()
+    assert emitted.returncode == 0, emitted.stderr
+    assert dat_path.exists()
+    assert opt_path.exists()
+    dat_bytes = dat_path.read_bytes()
+    assert b"\x14" in dat_bytes
+    assert "ABC001" in dat_bytes.decode("latin-1")
+    opt_text = opt_path.read_text(encoding="utf-8")
+    assert opt_text.startswith("ABC001,VOL001,IMAGES/ABC001.tif,Y,,,1")
+
+
+def test_loadfile_binary_route_forwards_flags(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    from ap_core import production_desk as desk
+
+    binary = tmp_path / "ap-desktop-slint.exe"
+    binary.write_bytes(b"MZ")
+    calls = []
+
+    def fake_run(cmd):
+        calls.append(list(cmd))
+        return Namespace(returncode=0)
+
+    monkeypatch.setenv("AP_PRODUCTION_DESK_BIN", str(binary))
+    monkeypatch.setattr(desk.subprocess, "run", fake_run)
+    args = Namespace(
+        loadfile_command="emit",
+        manifest="index.json",
+        volume="VOL001",
+        out_dat="VOL001.dat",
+        out_opt="VOL001.opt",
+        key=EVAL_KEY,
+    )
+    assert desk.run_loadfile(args) == 0
+    cmd = calls[0]
+    assert Path(cmd[0]) == binary
+    assert cmd[1:4] == ["production-desk", "loadfile", "emit"]
+    assert "--manifest" in cmd and "--volume" in cmd
+    assert "--out-dat" in cmd and "--out-opt" in cmd and "--key" in cmd
+    assert EVAL_KEY in cmd
+
+
 def test_portal_headers_and_purchase_links():
     root = Path(__file__).resolve().parents[1]
     headers = (root / "web" / "portal" / "_headers").read_text(encoding="utf-8")

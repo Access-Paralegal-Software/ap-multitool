@@ -350,6 +350,17 @@ def handle_production_desk(args):
     sys.exit(code)
 
 
+def handle_loadfile(args):
+    from ap_core.production_desk import DeskError, run_loadfile
+
+    try:
+        code = run_loadfile(args)
+    except DeskError as exc:
+        print(exc.report(), file=sys.stderr)
+        sys.exit(ExitCode.FAILED)
+    sys.exit(code)
+
+
 def handle_doctor(args):
     from ap_core.production_desk import doctor_report
 
@@ -396,6 +407,9 @@ Examples:
   apmultitool ocr --key KEY --input in.pdf --output out.pdf --text 1:Hello --report ocr.json
   apmultitool redact --key KEY --input in.pdf --output out.pdf --cert cert.pdf --reason Privilege --box 1,72,100,200,20 --report redact.json
   apmultitool doctor --key license.txt
+  apmultitool loadfile validate --dat VOL001.dat --opt VOL001.opt --root volume --report loadfile.json
+  apmultitool loadfile convert --dat VOL001.dat --format jsonl --out VOL001.jsonl
+  apmultitool loadfile emit --manifest index.json --volume VOL001 --out-dat VOL001.dat --out-opt VOL001.opt --key KEY
 """,
     )
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -493,6 +507,27 @@ Examples:
     p = sub.add_parser("doctor", help="Print local desk and license status as JSON")
     p.add_argument("--key", help="License key text, or a path to a one-line key file")
 
+    p = sub.add_parser("loadfile", help="Validate, convert, or emit Concordance DAT and Opticon OPT files")
+    loadfile_sub = p.add_subparsers(dest="loadfile_command", required=True)
+
+    validate = loadfile_sub.add_parser("validate", help="Check a DAT file and an optional OPT file")
+    validate.add_argument("--dat", required=True, help="Concordance DAT path")
+    validate.add_argument("--opt", help="Opticon OPT path")
+    validate.add_argument("--root", help="Volume root used to check relative paths")
+    validate.add_argument("--report", help="JSON report path")
+
+    convert = loadfile_sub.add_parser("convert", help="Convert a DAT file to JSONL or CSV")
+    convert.add_argument("--dat", required=True, help="Concordance DAT path")
+    convert.add_argument("--format", required=True, choices=["jsonl", "csv"], help="Output format")
+    convert.add_argument("--out", required=True, help="Converted output path")
+
+    emit = loadfile_sub.add_parser("emit", help="Write DAT and OPT files from a production manifest")
+    emit.add_argument("--manifest", required=True, help="Production manifest JSON path")
+    emit.add_argument("--volume", required=True, help="Volume name")
+    emit.add_argument("--out-dat", dest="out_dat", required=True, help="DAT output path")
+    emit.add_argument("--out-opt", dest="out_opt", required=True, help="OPT output path")
+    emit.add_argument("--key", required=True, help="Offline Ed25519 production desk key")
+
     # support-bundle
     p = sub.add_parser("support-bundle", help="Generate offline diagnostic support bundle")
     p.add_argument("-o", "--output-dir", default=None,
@@ -500,7 +535,7 @@ Examples:
 
     args = parser.parse_args()
     configure_logging(args)
-    desk_ops = {"scrub", "preflight", "ocr", "redact"}
+    desk_ops = {"scrub", "preflight", "ocr", "redact", "loadfile"}
     bates_desk = args.operation == "bates" and _bates_uses_production_desk(args)
     if args.operation != "doctor" and args.operation not in desk_ops and not bates_desk:
         enforce_offline_license_gate(args)
@@ -515,6 +550,7 @@ Examples:
         "preflight": handle_production_desk,
         "ocr": handle_production_desk,
         "redact": handle_production_desk,
+        "loadfile": handle_loadfile,
         "doctor": handle_doctor,
         "support-bundle": handle_support_bundle,
     }

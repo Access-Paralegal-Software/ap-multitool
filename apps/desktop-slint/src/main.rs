@@ -15,6 +15,10 @@ use std::rc::Rc;
 use ap_desktop_slint::licensing;
 use ap_desktop_slint::pdf_engine;
 use ap_desktop_slint::production_desk;
+use ap_desktop_slint::production_desk::load_file::{
+    convert_dat_to_path, emit_manifest_to_folder, read_dat, read_opt, summarize_validation_report,
+    validate_load_files, validation_report_json, LoadFileReport,
+};
 
 slint::include_modules!();
 
@@ -114,6 +118,7 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
     let app = AppWindow::new()?;
     let queue_items: Rc<RefCell<Vec<QueueItem>>> = Rc::new(RefCell::new(Vec::new()));
     let last_output_dir: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
+    let last_load_report: Rc<RefCell<Option<LoadFileReport>>> = Rc::new(RefCell::new(None));
     let license_mgr = Rc::new(licensing::LicenseManager::new());
 
     // Initial Entitlement Check
@@ -309,6 +314,268 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
 
     app.on_open_purchase_page(move || {
         licensing::LicenseManager::open_store();
+    });
+
+    let app_weak = app.as_weak();
+    app.on_load_pick_validate_dat(move || {
+        let app = match app_weak.upgrade() {
+            Some(a) => a,
+            None => return,
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Concordance DAT", &["dat", "DAT"])
+            .pick_file()
+        {
+            app.set_load_validate_dat_path(path.to_string_lossy().to_string().into());
+            app.set_status_message("DAT file selected for validation.".into());
+        }
+    });
+
+    let app_weak = app.as_weak();
+    app.on_load_pick_validate_opt(move || {
+        let app = match app_weak.upgrade() {
+            Some(a) => a,
+            None => return,
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Opticon OPT", &["opt", "OPT"])
+            .pick_file()
+        {
+            app.set_load_validate_opt_path(path.to_string_lossy().to_string().into());
+            app.set_status_message("OPT file selected for validation.".into());
+        }
+    });
+
+    let app_weak = app.as_weak();
+    app.on_load_pick_validate_root(move || {
+        let app = match app_weak.upgrade() {
+            Some(a) => a,
+            None => return,
+        };
+        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            app.set_load_validate_root_path(path.to_string_lossy().to_string().into());
+            app.set_status_message("Production root selected for validation.".into());
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let report_ref = last_load_report.clone();
+    app.on_load_run_validate(move || {
+        let app = match app_weak.upgrade() {
+            Some(a) => a,
+            None => return,
+        };
+        let dat_path = app.get_load_validate_dat_path().to_string();
+        if dat_path.trim().is_empty() {
+            app.set_status_message("Pick a DAT file.".into());
+            app.set_load_validate_summary("Pick a DAT file to validate.".into());
+            app.set_load_validate_has_report(false);
+            *report_ref.borrow_mut() = None;
+            return;
+        }
+        let dat = match read_dat(&dat_path) {
+            Ok(dat) => dat,
+            Err(err) => {
+                app.set_status_message(err.to_string().into());
+                app.set_load_validate_summary(err.to_string().into());
+                app.set_load_validate_has_report(false);
+                *report_ref.borrow_mut() = None;
+                return;
+            }
+        };
+        let opt_path = app.get_load_validate_opt_path().to_string();
+        let opt = if opt_path.trim().is_empty() {
+            None
+        } else {
+            match read_opt(&opt_path) {
+                Ok(opt) => Some(opt),
+                Err(err) => {
+                    app.set_status_message(err.to_string().into());
+                    app.set_load_validate_summary(err.to_string().into());
+                    app.set_load_validate_has_report(false);
+                    *report_ref.borrow_mut() = None;
+                    return;
+                }
+            }
+        };
+        let root_path = app.get_load_validate_root_path().to_string();
+        let root = if root_path.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(root_path))
+        };
+        let report = validate_load_files(&dat, opt.as_ref(), root.as_deref());
+        let summary = summarize_validation_report(&report);
+        let status = if report.ok {
+            format!(
+                "Load file validation passed. DAT rows: {}. OPT rows: {}.",
+                report.dat_rows, report.opt_rows
+            )
+        } else {
+            format!(
+                "Load file validation found {} issue(s). DAT rows: {}. OPT rows: {}.",
+                report.issues.len(),
+                report.dat_rows,
+                report.opt_rows
+            )
+        };
+        app.set_load_validate_summary(summary.into());
+        app.set_load_validate_has_report(true);
+        app.set_status_message(status.into());
+        *report_ref.borrow_mut() = Some(report);
+    });
+
+    let app_weak = app.as_weak();
+    let report_ref = last_load_report.clone();
+    app.on_load_save_report(move || {
+        let app = match app_weak.upgrade() {
+            Some(a) => a,
+            None => return,
+        };
+        let report = match report_ref.borrow().clone() {
+            Some(report) => report,
+            None => {
+                app.set_status_message("Run validate before saving a JSON report.".into());
+                return;
+            }
+        };
+        let bytes = match validation_report_json(&report) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                app.set_status_message(err.to_string().into());
+                return;
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("JSON report", &["json"])
+            .set_file_name("load_file_report.json")
+            .save_file()
+        {
+            match production_desk::commit_local_bytes(
+                &path.to_string_lossy(),
+                &bytes,
+                &bytes,
+            ) {
+                Ok(()) => {
+                    app.set_status_message(
+                        format!("Saved JSON report to {}.", path.to_string_lossy()).into(),
+                    );
+                }
+                Err(err) => {
+                    app.set_status_message(err.to_string().into());
+                }
+            }
+        }
+    });
+
+    let app_weak = app.as_weak();
+    app.on_load_pick_convert_dat(move || {
+        let app = match app_weak.upgrade() {
+            Some(a) => a,
+            None => return,
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Concordance DAT", &["dat", "DAT"])
+            .pick_file()
+        {
+            app.set_load_convert_dat_path(path.to_string_lossy().to_string().into());
+            app.set_status_message("DAT file selected for conversion.".into());
+        }
+    });
+
+    let app_weak = app.as_weak();
+    app.on_load_pick_convert_out(move || {
+        let app = match app_weak.upgrade() {
+            Some(a) => a,
+            None => return,
+        };
+        let format = app.get_load_convert_format().to_string();
+        let (label, ext, default_name) = if format.eq_ignore_ascii_case("CSV") {
+            ("RFC 4180 CSV", "csv", "converted.csv")
+        } else {
+            ("JSON Lines", "jsonl", "converted.jsonl")
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(label, &[ext])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            app.set_load_convert_out_path(path.to_string_lossy().to_string().into());
+            app.set_status_message("Output path selected for conversion.".into());
+        }
+    });
+
+    let app_weak = app.as_weak();
+    app.on_load_run_convert(move || {
+        let app = match app_weak.upgrade() {
+            Some(a) => a,
+            None => return,
+        };
+        let dat_path = app.get_load_convert_dat_path().to_string();
+        let format = app.get_load_convert_format().to_string();
+        let out_path = app.get_load_convert_out_path().to_string();
+        match convert_dat_to_path(&dat_path, &format, &out_path) {
+            Ok(message) => {
+                app.set_status_message(format!("{message} Saved to {out_path}.").into());
+            }
+            Err(err) => {
+                app.set_status_message(err.to_string().into());
+            }
+        }
+    });
+
+    let app_weak = app.as_weak();
+    app.on_load_pick_emit_manifest(move || {
+        let app = match app_weak.upgrade() {
+            Some(a) => a,
+            None => return,
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Production manifest JSON", &["json"])
+            .pick_file()
+        {
+            app.set_load_emit_manifest_path(path.to_string_lossy().to_string().into());
+            app.set_status_message("Production manifest selected for emit.".into());
+        }
+    });
+
+    let app_weak = app.as_weak();
+    app.on_load_pick_emit_folder(move || {
+        let app = match app_weak.upgrade() {
+            Some(a) => a,
+            None => return,
+        };
+        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            app.set_load_emit_folder_path(path.to_string_lossy().to_string().into());
+            app.set_status_message("Output folder selected for emit.".into());
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let lic_clone = license_mgr.clone();
+    app.on_load_run_emit(move || {
+        let app = match app_weak.upgrade() {
+            Some(a) => a,
+            None => return,
+        };
+        let license_key = match lic_clone.cached_offline_key() {
+            Ok(key) => key,
+            Err(err) => {
+                app.set_status_message(err.into());
+                return;
+            }
+        };
+        let manifest_path = app.get_load_emit_manifest_path().to_string();
+        let volume = app.get_load_emit_volume().to_string();
+        let folder = app.get_load_emit_folder_path().to_string();
+        match emit_manifest_to_folder(&manifest_path, &volume, &folder, &license_key) {
+            Ok(message) => {
+                app.set_status_message(message.into());
+            }
+            Err(err) => {
+                app.set_status_message(err.to_string().into());
+            }
+        }
     });
 
     #[cfg(target_os = "windows")]

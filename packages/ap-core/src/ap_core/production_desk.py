@@ -1,9 +1,12 @@
 """Local production desk bridge.
 
-Scrub, Bates, preflight, OCR, and redaction call the desktop binary when it
-is on disk. The local path checks the same Ed25519 key, writes the same
-JSON fields, and reads each output file back before it trusts a SHA-256.
-A Bates manifest also gets a CSV copy beside the JSON file.
+Scrub, Bates, preflight, OCR, redaction, and load files call the desktop
+binary when it is on disk. The local path checks the same Ed25519 key,
+writes the same JSON fields, and reads each output file back before it
+trusts a SHA-256. A Bates manifest also gets a CSV copy beside the JSON
+file. Load file validate and convert run locally when the binary is
+absent. Load file emit checks the Ed25519 key before it writes DAT or OPT
+bytes.
 Author: Alan Woodyard.
 """
 
@@ -39,6 +42,7 @@ MODULE_IDS = {
     "bates_stamp",
     "preflight_ocr",
     "redaction_cert",
+    "load_file",
 }
 COMMAND_MODULES = {
     "scrub": "metadata_scrubber",
@@ -91,6 +95,80 @@ def run_namespace(args) -> int:
         return _run_binary(binary, command, args)
     _run_local(command, args)
     return 0
+
+
+def run_loadfile(args) -> int:
+    """Run loadfile validate, convert, or emit.
+
+    The desktop binary handles all three commands when it is on disk.
+    Validate and convert also have a local Python path. Emit always checks
+    the Ed25519 key before any DAT or OPT file is written.
+    """
+    command = getattr(args, "loadfile_command", None)
+    if command not in {"validate", "convert", "emit"}:
+        raise DeskError("Invalid", "Unknown loadfile command.")
+    if command == "emit":
+        if not getattr(args, "key", None):
+            raise DeskError("Invalid", "Missing --key.")
+        require_module(args.key, "load_file")
+    binary = find_binary()
+    if binary is not None:
+        return _run_loadfile_binary(binary, command, args)
+    _run_loadfile_local(command, args)
+    return 0
+
+
+def _run_loadfile_binary(binary: Path, command: str, args) -> int:
+    cmd = [
+        str(binary),
+        "production-desk",
+        "loadfile",
+        command,
+        *_loadfile_flag_pairs(command, args),
+    ]
+    completed = subprocess.run(cmd)
+    return completed.returncode
+
+
+def _loadfile_flag_pairs(command: str, args) -> list[str]:
+    pairs: list[str] = []
+    if command == "validate":
+        pairs.extend(["--dat", args.dat])
+        if getattr(args, "opt", None):
+            pairs.extend(["--opt", args.opt])
+        if getattr(args, "root", None):
+            pairs.extend(["--root", args.root])
+        if getattr(args, "report", None):
+            pairs.extend(["--report", args.report])
+    elif command == "convert":
+        pairs.extend(["--dat", args.dat, "--format", args.format, "--out", args.out])
+    elif command == "emit":
+        pairs.extend(
+            [
+                "--manifest",
+                args.manifest,
+                "--volume",
+                args.volume,
+                "--out-dat",
+                args.out_dat,
+                "--out-opt",
+                args.out_opt,
+                "--key",
+                args.key,
+            ]
+        )
+    return pairs
+
+
+def _run_loadfile_local(command: str, args) -> None:
+    if command == "validate":
+        _local_loadfile_validate(args)
+    elif command == "convert":
+        _local_loadfile_convert(args)
+    elif command == "emit":
+        _local_loadfile_emit(args)
+    else:
+        raise DeskError("Invalid", "Unknown loadfile command.")
 
 
 def _run_binary(binary: Path, command: str, args) -> int:
@@ -2196,3 +2274,835 @@ def _format_points(value: float) -> str:
 
 def _points_milli(value: float) -> int:
     return int(round(value * 10000.0))
+
+
+_DAT_COLUMN = "\u0014"
+_DAT_QUOTE = "\u00fe"
+_DAT_NEWLINE = "\u00ae"
+_UTF8_BOM = b"\xef\xbb\xbf"
+_UTF16LE_BOM = b"\xff\xfe"
+_WIN1252_80_9F = (
+    "\u20ac",
+    "\u0081",
+    "\u201a",
+    "\u0192",
+    "\u201e",
+    "\u2026",
+    "\u2020",
+    "\u2021",
+    "\u02c6",
+    "\u2030",
+    "\u0160",
+    "\u2039",
+    "\u0152",
+    "\u008d",
+    "\u017d",
+    "\u008f",
+    "\u0090",
+    "\u2018",
+    "\u2019",
+    "\u201c",
+    "\u201d",
+    "\u2022",
+    "\u2013",
+    "\u2014",
+    "\u02dc",
+    "\u2122",
+    "\u0161",
+    "\u203a",
+    "\u0153",
+    "\u009d",
+    "\u017e",
+    "\u0178",
+)
+_PATH_COLUMNS = {
+    "NATIVE",
+    "NATIVELINK",
+    "NATIVEPATH",
+    "TEXT",
+    "TEXTPATH",
+    "TEXTLINK",
+    "OCRPATH",
+    "IMAGE",
+    "IMAGEPATH",
+    "FILEPATH",
+    "PATH",
+    "LINK",
+}
+_EMIT_HEADERS = (
+    "BEGDOC",
+    "ENDDOC",
+    "BEGNO",
+    "ENDNO",
+    "BEGATTACH",
+    "ENDATTACH",
+    "PAGECOUNT",
+    "VOLUME",
+    "FILENAME",
+    "NATIVELINK",
+    "INPUTSHA256",
+    "OUTPUTSHA256",
+)
+
+
+def _local_loadfile_validate(args) -> None:
+    dat = _read_dat(args.dat)
+    opt = _read_opt(args.opt) if getattr(args, "opt", None) else None
+    root = Path(args.root) if getattr(args, "root", None) else None
+    report = _validate_load_files(dat, opt, root)
+    if getattr(args, "report", None):
+        _write_json(args.report, report)
+    if report["ok"]:
+        print(
+            "Load file validation passed. "
+            f"DAT rows: {report['dat_rows']}. OPT rows: {report['opt_rows']}."
+        )
+        return
+    print(
+        f"Load file validation found {len(report['issues'])} issue(s). "
+        f"DAT rows: {report['dat_rows']}. OPT rows: {report['opt_rows']}."
+    )
+    raise DeskError(
+        "Invalid",
+        f"Load file validation found {len(report['issues'])} issue(s).",
+    )
+
+
+def _local_loadfile_convert(args) -> None:
+    _reject_same("DAT", args.dat, "output", args.out)
+    dat = _read_dat(args.dat)
+    if args.format == "jsonl":
+        body = _dat_to_jsonl(dat)
+    elif args.format == "csv":
+        body = _dat_to_rfc4180_csv(dat)
+    else:
+        raise DeskError("Invalid", "Format must be jsonl or csv.")
+    _write_bytes(args.out, body)
+    print(f"Wrote {args.format} output.")
+
+
+def _local_loadfile_emit(args) -> None:
+    require_module(args.key, "load_file")
+    _reject_same("DAT output", args.out_dat, "OPT output", args.out_opt)
+    _reject_same("Manifest", args.manifest, "DAT output", args.out_dat)
+    _reject_same("Manifest", args.manifest, "OPT output", args.out_opt)
+    try:
+        manifest_text = Path(args.manifest).read_text(encoding="utf-8")
+    except OSError as err:
+        raise DeskError("Pdf", f"Could not read the manifest file: {err}") from err
+    try:
+        manifest = json.loads(manifest_text)
+    except json.JSONDecodeError as err:
+        raise DeskError("Invalid", f"Could not read the manifest: {err}") from err
+    if not isinstance(manifest, dict):
+        raise DeskError("Invalid", "Could not read the manifest: expected an object.")
+    _verify_production_manifest(manifest)
+    volume = args.volume or ""
+    if not volume.strip():
+        raise DeskError("Invalid", "Volume name is required.")
+    dat_bytes = _emit_dat(manifest, volume)
+    opt_bytes = _emit_opt(manifest, volume)
+    written = [args.out_dat, args.out_opt]
+    try:
+        _write_bytes(args.out_dat, dat_bytes)
+        _write_bytes(args.out_opt, opt_bytes)
+    except DeskError:
+        _remove_paths(written)
+        raise
+    print("Wrote Concordance DAT and Opticon OPT files.")
+
+
+def _read_dat(path: str) -> dict:
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as err:
+        raise DeskError("Invalid", f"Could not read the DAT file: {err}") from err
+    return _parse_dat(raw)
+
+
+def _read_opt(path: str) -> dict:
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as err:
+        raise DeskError("Invalid", f"Could not read the OPT file: {err}") from err
+    return _parse_opt(raw)
+
+
+def _decode_load_file_bytes(data: bytes) -> str:
+    if data.startswith(_UTF8_BOM):
+        try:
+            return data[len(_UTF8_BOM) :].decode("utf-8")
+        except UnicodeDecodeError:
+            raise DeskError("Invalid", "Load file is not valid UTF-8.") from None
+    if data.startswith(_UTF16LE_BOM):
+        body = data[len(_UTF16LE_BOM) :]
+        if len(body) % 2 != 0:
+            raise DeskError("Invalid", "UTF-16LE load file has an odd byte count.")
+        try:
+            return body.decode("utf-16-le")
+        except UnicodeDecodeError:
+            raise DeskError("Invalid", "UTF-16LE load file is not valid.") from None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return _decode_windows_1252(data)
+
+
+def _decode_windows_1252(data: bytes) -> str:
+    chars = []
+    for byte in data:
+        if 0x80 <= byte <= 0x9F:
+            chars.append(_WIN1252_80_9F[byte - 0x80])
+        else:
+            chars.append(chr(byte))
+    return "".join(chars)
+
+
+def _parse_dat(data: bytes) -> dict:
+    text = _decode_load_file_bytes(data)
+    records = _parse_delimited_records(text)
+    if not records:
+        raise DeskError("Invalid", "DAT file needs a header row.")
+    headers = [value.strip() for value in records[0]]
+    if all(not header for header in headers):
+        raise DeskError("Invalid", "DAT file needs a header row.")
+    return {"headers": headers, "rows": records[1:]}
+
+
+def _parse_delimited_records(text: str) -> list[list[str]]:
+    chars = list(text)
+    records: list[list[str]] = []
+    row: list[str] = []
+    field: list[str] = []
+    index = 0
+    in_quotes = False
+    row_started = False
+    while index < len(chars):
+        ch = chars[index]
+        if in_quotes:
+            if ch == _DAT_QUOTE:
+                if index + 1 < len(chars) and chars[index + 1] == _DAT_QUOTE:
+                    field.append(_DAT_QUOTE)
+                    index += 2
+                    continue
+                in_quotes = False
+                index += 1
+                continue
+            field.append(ch)
+            index += 1
+            continue
+        if ch == _DAT_QUOTE and not field:
+            in_quotes = True
+            row_started = True
+            index += 1
+            continue
+        if ch == _DAT_COLUMN:
+            row.append("".join(field))
+            field = []
+            row_started = True
+            index += 1
+            continue
+        if ch == _DAT_NEWLINE or ch == "\n":
+            row.append("".join(field))
+            records.append(row)
+            row = []
+            field = []
+            row_started = False
+            index += 1
+            if index < len(chars) and chars[index] == "\r":
+                index += 1
+            if index < len(chars) and chars[index] == "\n":
+                index += 1
+            continue
+        if ch == "\r":
+            index += 1
+            continue
+        field.append(ch)
+        row_started = True
+        index += 1
+    if in_quotes:
+        raise DeskError("Invalid", "DAT field quote is not closed.")
+    if row_started or field or row:
+        row.append("".join(field))
+        records.append(row)
+    return records
+
+
+def _parse_opt(data: bytes) -> dict:
+    text = _decode_load_file_bytes(data)
+    rows = []
+    for line_index, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.rstrip("\r")
+        if not line.strip():
+            continue
+        fields = _split_opt_line(line)
+        if len(fields) != 7:
+            raise DeskError("Invalid", f"OPT row {line_index} needs 7 columns.")
+        rows.append(
+            {
+                "page_id": fields[0],
+                "volume": fields[1],
+                "image_path": fields[2],
+                "doc_break": fields[3],
+                "folder": fields[4],
+                "box_label": fields[5],
+                "page_count": fields[6],
+            }
+        )
+    return {"rows": rows}
+
+
+def _split_opt_line(line: str) -> list[str]:
+    chars = list(line)
+    fields: list[str] = []
+    field: list[str] = []
+    index = 0
+    in_quotes = False
+    while index < len(chars):
+        ch = chars[index]
+        if in_quotes:
+            if ch == '"':
+                if index + 1 < len(chars) and chars[index + 1] == '"':
+                    field.append('"')
+                    index += 2
+                    continue
+                in_quotes = False
+                index += 1
+                continue
+            field.append(ch)
+            index += 1
+            continue
+        if ch == '"' and not field:
+            in_quotes = True
+            index += 1
+            continue
+        if ch == ",":
+            fields.append("".join(field))
+            field = []
+            index += 1
+            continue
+        field.append(ch)
+        index += 1
+    fields.append("".join(field))
+    return fields
+
+
+def _validate_load_files(dat: dict, opt: dict | None, root: Path | None) -> dict:
+    issues: list[dict] = []
+    _check_column_drift(dat, issues)
+    _check_bates_sequence(dat, issues)
+    _check_family_ranges(dat, issues)
+    if opt is not None:
+        _check_opt_breaks(dat, opt, issues)
+    if root is not None:
+        _check_disk_paths(dat, opt, root, issues)
+    return {
+        "ok": not issues,
+        "dat_rows": len(dat["rows"]),
+        "opt_rows": 0 if opt is None else len(opt["rows"]),
+        "issues": issues,
+    }
+
+
+def _check_column_drift(dat: dict, issues: list[dict]) -> None:
+    expected = len(dat["headers"])
+    for index, row in enumerate(dat["rows"], start=1):
+        if len(row) != expected:
+            issues.append(
+                {
+                    "kind": "column_drift",
+                    "detail": (
+                        f"Row {index} has {len(row)} columns. "
+                        f"Header has {expected} columns."
+                    ),
+                    "row": index,
+                }
+            )
+
+
+def _check_bates_sequence(dat: dict, issues: list[dict]) -> None:
+    columns = _bates_columns(dat)
+    if columns is None:
+        issues.append(
+            {
+                "kind": "bates_gap",
+                "detail": "DAT header needs BEGNO and ENDNO, or BEGDOC and ENDDOC.",
+                "row": None,
+            }
+        )
+        return
+    begin_idx, end_idx = columns
+    parsed = []
+    for index, row in enumerate(dat["rows"], start=1):
+        begin = _cell(row, begin_idx)
+        end = _cell(row, end_idx)
+        start = _parse_bates_parts(begin)
+        stop = _parse_bates_parts(end)
+        if start is None or stop is None:
+            issues.append(
+                {
+                    "kind": "bates_gap",
+                    "detail": f"Row {index} Bates values {begin} and {end} are not readable.",
+                    "row": index,
+                }
+            )
+            continue
+        if start["prefix"] != stop["prefix"] or start["suffix"] != stop["suffix"]:
+            issues.append(
+                {
+                    "kind": "bates_gap",
+                    "detail": (
+                        f"Row {index} Bates start {begin} and end {end} "
+                        "do not share a prefix."
+                    ),
+                    "row": index,
+                }
+            )
+            continue
+        if stop["number"] < start["number"]:
+            issues.append(
+                {
+                    "kind": "bates_gap",
+                    "detail": f"Row {index} Bates end {end} is before start {begin}.",
+                    "row": index,
+                }
+            )
+            continue
+        parsed.append((index, start, stop, begin, end))
+    parsed.sort(
+        key=lambda item: (
+            item[1]["prefix"],
+            item[1]["suffix"],
+            item[1]["number"],
+            item[0],
+        )
+    )
+    seen_starts: set[str] = set()
+    for row, start, _stop, begin, _end in parsed:
+        key = f"{start['prefix']}|{start['suffix']}|{start['number']}"
+        if key in seen_starts:
+            issues.append(
+                {
+                    "kind": "bates_duplicate",
+                    "detail": f"Row {row} repeats Bates start {begin}.",
+                    "row": row,
+                }
+            )
+        else:
+            seen_starts.add(key)
+    for previous, current in zip(parsed, parsed[1:]):
+        prev_row, prev_start, prev_end, _prev_begin, prev_end_text = previous
+        row, start, _stop, begin, _end = current
+        if prev_start["prefix"] != start["prefix"] or prev_start["suffix"] != start["suffix"]:
+            continue
+        if start["number"] <= prev_end["number"]:
+            issues.append(
+                {
+                    "kind": "bates_duplicate",
+                    "detail": (
+                        f"Row {row} Bates start {begin} overlaps row {prev_row} "
+                        f"ending {prev_end_text}."
+                    ),
+                    "row": row,
+                }
+            )
+        elif start["number"] != prev_end["number"] + 1:
+            issues.append(
+                {
+                    "kind": "bates_gap",
+                    "detail": (
+                        f"Bates gap after row {prev_row} ending {prev_end_text}. "
+                        f"Next start is {begin}."
+                    ),
+                    "row": row,
+                }
+            )
+
+
+def _check_family_ranges(dat: dict, issues: list[dict]) -> None:
+    beg_attach = _column_index(dat["headers"], "BEGATTACH")
+    if beg_attach is None:
+        return
+    end_attach = _column_index(dat["headers"], "ENDATTACH")
+    if end_attach is None:
+        issues.append(
+            {
+                "kind": "family_range",
+                "detail": "DAT header has BEGATTACH and needs ENDATTACH.",
+                "row": None,
+            }
+        )
+        return
+    columns = _bates_columns(dat)
+    if columns is None:
+        return
+    begin_idx, end_idx = columns
+    families: dict[str, list[tuple[int, str, str, str]]] = {}
+    for index, row in enumerate(dat["rows"], start=1):
+        family_begin = _cell(row, beg_attach)
+        family_end = _cell(row, end_attach)
+        if not family_begin and not family_end:
+            continue
+        if not family_begin or not family_end:
+            issues.append(
+                {
+                    "kind": "family_range",
+                    "detail": f"Row {index} needs both BEGATTACH and ENDATTACH.",
+                    "row": index,
+                }
+            )
+            continue
+        families.setdefault(family_begin, []).append(
+            (index, _cell(row, begin_idx), _cell(row, end_idx), family_end)
+        )
+    for family_begin, members in families.items():
+        family_end = members[0][3]
+        for row, _begin, _end, end_attach_value in members:
+            if end_attach_value != family_end:
+                issues.append(
+                    {
+                        "kind": "family_range",
+                        "detail": (
+                            f"Row {row} ENDATTACH {end_attach_value} does not match "
+                            f"family {family_begin} ending {family_end}."
+                        ),
+                        "row": row,
+                    }
+                )
+        parent = next((member for member in members if member[1] == family_begin), None)
+        if parent is None:
+            issues.append(
+                {
+                    "kind": "family_range",
+                    "detail": (
+                        f"Family {family_begin} has no document that starts on BEGATTACH."
+                    ),
+                    "row": None,
+                }
+            )
+        last_end = max((member[2] for member in members), key=_bates_order_key)
+        if last_end != family_end:
+            issues.append(
+                {
+                    "kind": "family_range",
+                    "detail": (
+                        f"Family {family_begin} ENDATTACH {family_end} does not match "
+                        "the last document end."
+                    ),
+                    "row": None,
+                }
+            )
+        start = _parse_bates_parts(family_begin)
+        stop = _parse_bates_parts(family_end)
+        if start is not None and stop is not None:
+            if (
+                stop["number"] < start["number"]
+                or start["prefix"] != stop["prefix"]
+                or start["suffix"] != stop["suffix"]
+            ):
+                issues.append(
+                    {
+                        "kind": "family_range",
+                        "detail": (
+                            f"Family {family_begin} to {family_end} is not a forward "
+                            "Bates range."
+                        ),
+                        "row": None,
+                    }
+                )
+
+
+def _check_opt_breaks(dat: dict, opt: dict, issues: list[dict]) -> None:
+    dat_starts = _document_start_ids(dat)
+    opt_breaks = [
+        row["page_id"]
+        for row in opt["rows"]
+        if row["doc_break"].lower() == "y"
+    ]
+    if dat_starts != opt_breaks:
+        issues.append(
+            {
+                "kind": "opt_break",
+                "detail": (
+                    f"OPT Y document breaks {_join_ids(opt_breaks)} do not match "
+                    f"DAT document starts {_join_ids(dat_starts)}."
+                ),
+                "row": None,
+            }
+        )
+
+
+def _check_disk_paths(dat: dict, opt: dict | None, root: Path, issues: list[dict]) -> None:
+    path_indexes = [
+        index
+        for index, header in enumerate(dat["headers"])
+        if header.strip().upper() in _PATH_COLUMNS
+    ]
+    for row_index, row in enumerate(dat["rows"], start=1):
+        for column in path_indexes:
+            _check_one_path(root, _cell(row, column), row_index, issues)
+    if opt is not None:
+        for row_index, row in enumerate(opt["rows"], start=1):
+            _check_one_path(root, row["image_path"], row_index, issues)
+
+
+def _check_one_path(root: Path, value: str, row: int | None, issues: list[dict]) -> None:
+    trimmed = value.strip()
+    if not trimmed or _is_absolute_load_path(trimmed):
+        return
+    joined = _join_root(root, trimmed)
+    if not joined.exists():
+        issues.append(
+            {
+                "kind": "missing_path",
+                "detail": f"Path {trimmed} is not on disk.",
+                "row": row,
+            }
+        )
+
+
+def _join_root(root: Path, relative: str) -> Path:
+    path = root
+    for segment in relative.replace("\\", "/").split("/"):
+        if not segment or segment == ".":
+            continue
+        path = path / segment
+    return path
+
+
+def _is_absolute_load_path(value: str) -> bool:
+    return value.startswith("/") or value.startswith("\\") or (
+        len(value) >= 2 and value[1] == ":"
+    )
+
+
+def _dat_to_jsonl(dat: dict) -> bytes:
+    lines = []
+    for row in dat["rows"]:
+        parts = []
+        for index, header in enumerate(dat["headers"]):
+            parts.append(
+                json.dumps(header, ensure_ascii=False)
+                + ":"
+                + json.dumps(_cell(row, index), ensure_ascii=False)
+            )
+        lines.append("{" + ",".join(parts) + "}")
+    body = "\n".join(lines)
+    if lines:
+        body += "\n"
+    return body.encode("utf-8")
+
+
+def _dat_to_rfc4180_csv(dat: dict) -> bytes:
+    rows = [dat["headers"]]
+    for row in dat["rows"]:
+        rows.append([_cell(row, index) for index in range(len(dat["headers"]))])
+    lines = []
+    for cells in rows:
+        lines.append(",".join(_csv_escape(cell) for cell in cells))
+    return ("\r\n".join(lines) + "\r\n").encode("utf-8")
+
+
+def _csv_escape(value: str) -> str:
+    needs_quotes = any(ch in value for ch in (",", '"', "\n", "\r", "\u0014", "\u00fe"))
+    if not needs_quotes:
+        return value
+    return '"' + value.replace('"', '""') + '"'
+
+
+def _verify_production_manifest(manifest: dict) -> None:
+    rows = manifest.get("rows")
+    if not isinstance(rows, list):
+        raise DeskError("Invalid", "Could not read the manifest: rows are missing.")
+    try:
+        ordered = sorted(
+            rows,
+            key=lambda row: (
+                row["source_name"],
+                row["output_path"],
+                row["bates_start"],
+                row["input_sha256"],
+            ),
+        )
+    except (KeyError, TypeError):
+        raise DeskError("Invalid", "Could not read the manifest: row fields are incomplete.") from None
+    if ordered != rows:
+        raise DeskError("Invalid", "Production index order is not canonical.")
+    try:
+        digest = _sha256(
+            _canonical_manifest(
+                manifest["prefix"],
+                manifest.get("suffix") or "",
+                int(manifest["start_number"]),
+                int(manifest["padding"]),
+                rows,
+            )
+        )
+    except (KeyError, TypeError, ValueError):
+        raise DeskError("Invalid", "Could not read the manifest: header fields are incomplete.") from None
+    if digest != manifest.get("manifest_sha256"):
+        raise DeskError("Invalid", "Production index digest does not match the rows.")
+
+
+def _emit_dat(manifest: dict, volume: str) -> bytes:
+    out = bytearray()
+    _write_dat_record(out, list(_EMIT_HEADERS))
+    for row in manifest["rows"]:
+        record = [
+            str(row["bates_start"]),
+            str(row["bates_end"]),
+            str(row["bates_start"]),
+            str(row["bates_end"]),
+            str(row["bates_start"]),
+            str(row["bates_end"]),
+            str(row["page_count"]),
+            volume,
+            str(row["output_name"]),
+            str(row["output_path"]),
+            str(row["input_sha256"]),
+            str(row["output_sha256"]),
+        ]
+        _write_dat_record(out, record)
+    return bytes(out)
+
+
+def _write_dat_record(out: bytearray, fields: list[str]) -> None:
+    for index, field in enumerate(fields):
+        if index:
+            _push_encoded_char(out, _DAT_COLUMN)
+        _push_encoded_char(out, _DAT_QUOTE)
+        for ch in field:
+            if ch == _DAT_QUOTE:
+                _push_encoded_char(out, _DAT_QUOTE)
+            _push_encoded_char(out, ch)
+        _push_encoded_char(out, _DAT_QUOTE)
+    _push_encoded_char(out, _DAT_NEWLINE)
+    out.extend(b"\r\n")
+
+
+def _push_encoded_char(out: bytearray, ch: str) -> None:
+    code = ord(ch)
+    if code <= 0x7F:
+        out.append(code)
+        return
+    encoded = _windows_1252_byte(ch)
+    if encoded is not None:
+        out.append(encoded)
+        return
+    out.extend(ch.encode("utf-8"))
+
+
+def _windows_1252_byte(ch: str) -> int | None:
+    code = ord(ch)
+    if code <= 0xFF and not 0x80 <= code <= 0x9F:
+        return code
+    try:
+        return 0x80 + _WIN1252_80_9F.index(ch)
+    except ValueError:
+        return None
+
+
+def _emit_opt(manifest: dict, volume: str) -> bytes:
+    lines = []
+    for row in manifest["rows"]:
+        pages = _page_ids(row)
+        for index, page_id in enumerate(pages):
+            doc_break = "Y" if index == 0 else ""
+            page_count = str(row["page_count"]) if index == 0 else ""
+            image_path = f"IMAGES/{page_id}.tif"
+            lines.append(f"{page_id},{volume},{image_path},{doc_break},,,{page_count}")
+    if not lines:
+        return b""
+    return ("\r\n".join(lines) + "\r\n").encode("utf-8")
+
+
+def _page_ids(row: dict) -> list[str]:
+    start = _parse_bates_parts(str(row["bates_start"]))
+    if start is None:
+        raise DeskError("Invalid", f"Bates start {row['bates_start']} is not readable.")
+    page_count = int(row["page_count"])
+    ids = []
+    for offset in range(page_count):
+        number = start["number"] + offset
+        if number > 0xFFFFFFFF:
+            raise DeskError("Invalid", "Bates page number is too large.")
+        ids.append(
+            f"{start['prefix']}{number:0{start['padding']}d}{start['suffix']}"
+        )
+    return ids
+
+
+def _bates_columns(dat: dict) -> tuple[int, int] | None:
+    begin = _column_index(dat["headers"], "BEGNO")
+    end = _column_index(dat["headers"], "ENDNO")
+    if begin is not None and end is not None:
+        return begin, end
+    begin = _column_index(dat["headers"], "BEGDOC")
+    end = _column_index(dat["headers"], "ENDDOC")
+    if begin is not None and end is not None:
+        return begin, end
+    return None
+
+
+def _document_start_ids(dat: dict) -> list[str]:
+    index = _column_index(dat["headers"], "BEGDOC")
+    if index is None:
+        index = _column_index(dat["headers"], "BEGNO")
+    if index is None:
+        index = _column_index(dat["headers"], "DOCID")
+    if index is None:
+        return []
+    return [_cell(row, index) for row in dat["rows"]]
+
+
+def _column_index(headers: list[str], name: str) -> int | None:
+    target = name.lower()
+    for index, header in enumerate(headers):
+        if header.lower() == target:
+            return index
+    return None
+
+
+def _cell(row: list[str], index: int) -> str:
+    if 0 <= index < len(row):
+        return row[index]
+    return ""
+
+
+def _parse_bates_parts(value: str) -> dict | None:
+    if not value:
+        return None
+    end = len(value)
+    while end > 0 and not ("0" <= value[end - 1] <= "9"):
+        end -= 1
+    if end == 0:
+        return None
+    start = end
+    while start > 0 and "0" <= value[start - 1] <= "9":
+        start -= 1
+    digits = value[start:end]
+    try:
+        number = int(digits)
+    except ValueError:
+        return None
+    if number > 0xFFFFFFFF:
+        return None
+    return {
+        "prefix": value[:start],
+        "number": number,
+        "padding": len(digits),
+        "suffix": value[end:],
+    }
+
+
+def _bates_order_key(value: str):
+    parts = _parse_bates_parts(value)
+    if parts is None:
+        return (1, value, "", 0)
+    return (0, parts["prefix"], parts["suffix"], parts["number"])
+
+
+def _join_ids(ids: list[str]) -> str:
+    if not ids:
+        return "none"
+    return ", ".join(ids)

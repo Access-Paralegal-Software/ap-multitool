@@ -5,6 +5,7 @@
 //! Author: Alan Woodyard.
 
 pub mod bates_stamp;
+pub mod load_file;
 pub mod metadata_scrubber;
 pub mod preflight_ocr;
 pub mod redaction_cert;
@@ -436,12 +437,15 @@ Usage: production-desk scrub --key KEY --input FILE --output FILE [--report FILE
 production-desk stamp --key KEY --input FILE --output FILE --prefix PREFIX --start N --padding N [--suffix TEXT] [--pages FIRST-LAST] [--source NAME] [--manifest FILE]
 production-desk preflight --key KEY --input FILE [--report FILE]
 production-desk ocr --key KEY --input FILE --output FILE [--text PAGE:TEXT] [--report FILE]
-production-desk redact --key KEY --input FILE --output FILE --cert FILE --reason TEXT --box PAGE,X,Y,WIDTH,HEIGHT [--report FILE]";
+production-desk redact --key KEY --input FILE --output FILE --cert FILE --reason TEXT --box PAGE,X,Y,WIDTH,HEIGHT [--report FILE]
+production-desk loadfile validate --dat FILE [--opt FILE] [--root DIR] [--report FILE]
+production-desk loadfile convert --dat FILE --format jsonl|csv --out FILE
+production-desk loadfile emit --manifest FILE --volume NAME --out-dat FILE --out-opt FILE --key KEY";
 
-/// Local commands for scrub, stamp, preflight, OCR text, and redaction.
+/// Local commands for scrub, stamp, preflight, OCR text, redaction, and load files.
 ///
 /// The work reads and writes the paths the caller supplies. It does not open a socket.
-/// Each command checks the Ed25519 key before it writes an output file.
+/// Gated commands check the Ed25519 key before they write an output file.
 pub fn run_offline(args: &[String]) -> Result<(), DeskError> {
     match args.first().map(String::as_str) {
         Some("scrub") => run_scrub(args),
@@ -449,6 +453,7 @@ pub fn run_offline(args: &[String]) -> Result<(), DeskError> {
         Some("preflight") => run_preflight(args),
         Some("ocr") => run_ocr(args),
         Some("redact") => run_redact(args),
+        Some("loadfile") => run_loadfile(args),
         _ => Err(DeskError::Invalid(OFFLINE_USAGE.to_string())),
     }
 }
@@ -612,6 +617,129 @@ fn run_ocr(args: &[String]) -> Result<(), DeskError> {
     write_local_files(&files)?;
     println!("{}", recognized.result.detail);
     Ok(())
+}
+
+fn run_loadfile(args: &[String]) -> Result<(), DeskError> {
+    match args.get(1).map(String::as_str) {
+        Some("validate") => run_loadfile_validate(args),
+        Some("convert") => run_loadfile_convert(args),
+        Some("emit") => run_loadfile_emit(args),
+        _ => Err(DeskError::Invalid(OFFLINE_USAGE.to_string())),
+    }
+}
+
+fn run_loadfile_validate(args: &[String]) -> Result<(), DeskError> {
+    let flags = take_loadfile_flags(args, "validate")?;
+    let dat_path = require_single(&flags, "--dat")?;
+    let opt_path = optional_single(&flags, "--opt")?;
+    let root = optional_single(&flags, "--root")?;
+    let report_path = optional_single(&flags, "--report")?;
+    reject_unexpected(&flags, &["--dat", "--opt", "--root", "--report"])?;
+    let dat = load_file::read_dat(dat_path)?;
+    let opt = match opt_path {
+        Some(path) => Some(load_file::read_opt(path)?),
+        None => None,
+    };
+    let report = load_file::validate_load_files(&dat, opt.as_ref(), root.map(Path::new));
+    if let Some(path) = report_path {
+        write_json(path, &report)?;
+    }
+    if report.ok {
+        println!(
+            "Load file validation passed. DAT rows: {}. OPT rows: {}.",
+            report.dat_rows, report.opt_rows
+        );
+        Ok(())
+    } else {
+        println!(
+            "Load file validation found {} issue(s). DAT rows: {}. OPT rows: {}.",
+            report.issues.len(),
+            report.dat_rows,
+            report.opt_rows
+        );
+        Err(DeskError::Invalid(format!(
+            "Load file validation found {} issue(s).",
+            report.issues.len()
+        )))
+    }
+}
+
+fn run_loadfile_convert(args: &[String]) -> Result<(), DeskError> {
+    let flags = take_loadfile_flags(args, "convert")?;
+    let dat_path = require_single(&flags, "--dat")?;
+    let format = require_single(&flags, "--format")?;
+    let out_path = require_single(&flags, "--out")?;
+    reject_unexpected(&flags, &["--dat", "--format", "--out"])?;
+    reject_same_path("DAT", dat_path, "output", out_path)?;
+    let dat = load_file::read_dat(dat_path)?;
+    let bytes = match format {
+        "jsonl" => load_file::to_jsonl(&dat)?,
+        "csv" => load_file::to_rfc4180_csv(&dat)?,
+        _ => {
+            return Err(DeskError::Invalid(
+                "Format must be jsonl or csv.".to_string(),
+            ))
+        }
+    };
+    load_file::write_converted(out_path, &bytes)?;
+    println!("Wrote {format} output.");
+    Ok(())
+}
+
+fn run_loadfile_emit(args: &[String]) -> Result<(), DeskError> {
+    let flags = take_loadfile_flags(args, "emit")?;
+    let manifest_path = require_single(&flags, "--manifest")?;
+    let volume = require_single(&flags, "--volume")?;
+    let out_dat = require_single(&flags, "--out-dat")?;
+    let out_opt = require_single(&flags, "--out-opt")?;
+    let key = require_single(&flags, "--key")?;
+    reject_unexpected(
+        &flags,
+        &["--manifest", "--volume", "--out-dat", "--out-opt", "--key"],
+    )?;
+    require_module(key, licensing::MODULE_LOAD_FILE)?;
+    reject_same_path("DAT output", out_dat, "OPT output", out_opt)?;
+    reject_same_path("Manifest", manifest_path, "DAT output", out_dat)?;
+    reject_same_path("Manifest", manifest_path, "OPT output", out_opt)?;
+    let manifest_text = fs::read_to_string(manifest_path)
+        .map_err(|err| io_message("read the manifest file", err))?;
+    let manifest: bates_stamp::ProductionManifest = serde_json::from_str(&manifest_text)
+        .map_err(|err| DeskError::Invalid(format!("Could not read the manifest: {err}")))?;
+    let emitted = load_file::emit_from_manifest(&manifest, volume, key)?;
+    write_local_files(&[
+        (out_dat, emitted.dat_bytes.as_slice()),
+        (out_opt, emitted.opt_bytes.as_slice()),
+    ])?;
+    println!("Wrote Concordance DAT and Opticon OPT files.");
+    Ok(())
+}
+
+fn take_loadfile_flags<'a>(args: &'a [String], command: &str) -> Result<FlagSet<'a>, DeskError> {
+    if args.first().map(String::as_str) != Some("loadfile")
+        || args.get(1).map(String::as_str) != Some(command)
+    {
+        return Err(DeskError::Invalid(OFFLINE_USAGE.to_string()));
+    }
+    let mut singles = Vec::new();
+    let mut index = 2;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let Some(value) = args.get(index + 1).filter(|value| !value.starts_with("--")) else {
+            return Err(DeskError::Invalid(format!("Missing value for {flag}.")));
+        };
+        match flag {
+            "--dat" | "--opt" | "--root" | "--report" | "--format" | "--out" | "--manifest"
+            | "--volume" | "--out-dat" | "--out-opt" | "--key" => {
+                singles.push((flag, value.as_str()));
+            }
+            _ => return Err(DeskError::Invalid(format!("Unknown argument {flag}."))),
+        }
+        index += 2;
+    }
+    Ok(FlagSet {
+        singles,
+        repeats: Vec::new(),
+    })
 }
 
 fn run_redact(args: &[String]) -> Result<(), DeskError> {

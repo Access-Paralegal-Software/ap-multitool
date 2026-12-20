@@ -27,12 +27,14 @@ pub const MODULE_METADATA_SCRUBBER: &str = "metadata_scrubber";
 pub const MODULE_BATES_STAMP: &str = "bates_stamp";
 pub const MODULE_PREFLIGHT_OCR: &str = "preflight_ocr";
 pub const MODULE_REDACTION_CERT: &str = "redaction_cert";
+pub const MODULE_LOAD_FILE: &str = "load_file";
 
-pub const PRODUCTION_DESK_MODULE_IDS: [&str; 4] = [
+pub const PRODUCTION_DESK_MODULE_IDS: [&str; 5] = [
     MODULE_METADATA_SCRUBBER,
     MODULE_BATES_STAMP,
     MODULE_PREFLIGHT_OCR,
     MODULE_REDACTION_CERT,
+    MODULE_LOAD_FILE,
 ];
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -134,6 +136,29 @@ impl LicenseManager {
         }
     }
 
+    /// Return the cached license key when the local cache verifies.
+    ///
+    /// A missing, unreadable, changed, or invalid cache returns the same
+    /// messages as verify_offline. Callers write files only after this returns.
+    pub fn cached_offline_key(&self) -> Result<String, String> {
+        if !self.cache_path.exists() {
+            return Err("No license key on this computer.".to_string());
+        }
+
+        let content = fs::read_to_string(&self.cache_path)
+            .map_err(|_| "License file could not be read.".to_string())?;
+        let cache: LicenseCache = serde_json::from_str(&content)
+            .map_err(|_| "License file could not be read.".to_string())?;
+
+        let expected_sig = Self::compute_signature(&cache.key, &cache.cached_at);
+        if expected_sig != cache.signature {
+            return Err("License file was changed.".to_string());
+        }
+
+        validate_offline_key(&cache.key)?;
+        Ok(cache.key)
+    }
+
     pub fn activate_offline_key(&self, key: &str) -> Result<String, String> {
         let claims = validate_offline_key(key)?;
         let stored_key = normalize_key_text(key);
@@ -192,7 +217,7 @@ pub fn validate_offline_key(key: &str) -> Result<OfflineKeyClaims, String> {
 
 /// Authorize the local production desk from a v1.0.1 Ed25519 key.
 ///
-/// Trial, founder, and commercial keys that pass validate_offline_key receive all four module ids.
+/// Trial, founder, and commercial keys that pass validate_offline_key receive all five module ids.
 /// The check uses the compiled public key and the key text supplied by the caller.
 /// Callers write output files only after this function returns.
 pub fn authorize_production_desk(key: &str) -> Result<ProductionDeskEntitlement, String> {
@@ -638,6 +663,7 @@ mod tests {
         assert!(grant.allows(MODULE_BATES_STAMP));
         assert!(grant.allows(MODULE_PREFLIGHT_OCR));
         assert!(grant.allows(MODULE_REDACTION_CERT));
+        assert!(grant.allows(MODULE_LOAD_FILE));
 
         let narrowed = ProductionDeskEntitlement {
             claims: grant.claims.clone(),
@@ -645,6 +671,7 @@ mod tests {
         };
         assert!(narrowed.allows(MODULE_METADATA_SCRUBBER));
         assert!(!narrowed.allows(MODULE_BATES_STAMP));
+        assert!(!narrowed.allows(MODULE_LOAD_FILE));
 
         assert_eq!(
             authorize_production_desk(EVAL_KEY_EXPIRED).unwrap_err(),
