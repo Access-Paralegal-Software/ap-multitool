@@ -27,12 +27,14 @@ pub const MODULE_METADATA_SCRUBBER: &str = "metadata_scrubber";
 pub const MODULE_BATES_STAMP: &str = "bates_stamp";
 pub const MODULE_PREFLIGHT_OCR: &str = "preflight_ocr";
 pub const MODULE_REDACTION_CERT: &str = "redaction_cert";
+pub const MODULE_LOAD_FILE: &str = "load_file";
 
-pub const PRODUCTION_DESK_MODULE_IDS: [&str; 4] = [
+pub const PRODUCTION_DESK_MODULE_IDS: [&str; 5] = [
     MODULE_METADATA_SCRUBBER,
     MODULE_BATES_STAMP,
     MODULE_PREFLIGHT_OCR,
     MODULE_REDACTION_CERT,
+    MODULE_LOAD_FILE,
 ];
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -192,7 +194,7 @@ pub fn validate_offline_key(key: &str) -> Result<OfflineKeyClaims, String> {
 
 /// Authorize the local production desk from a v1.0.1 Ed25519 key.
 ///
-/// Trial, founder, and commercial keys that pass validate_offline_key receive all four module ids.
+/// Trial, founder, and commercial keys that pass validate_offline_key receive all five module ids.
 /// The check uses the compiled public key and the key text supplied by the caller.
 /// Callers write output files only after this function returns.
 pub fn authorize_production_desk(key: &str) -> Result<ProductionDeskEntitlement, String> {
@@ -638,6 +640,7 @@ mod tests {
         assert!(grant.allows(MODULE_BATES_STAMP));
         assert!(grant.allows(MODULE_PREFLIGHT_OCR));
         assert!(grant.allows(MODULE_REDACTION_CERT));
+        assert!(grant.allows(MODULE_LOAD_FILE));
 
         let narrowed = ProductionDeskEntitlement {
             claims: grant.claims.clone(),
@@ -645,6 +648,7 @@ mod tests {
         };
         assert!(narrowed.allows(MODULE_METADATA_SCRUBBER));
         assert!(!narrowed.allows(MODULE_BATES_STAMP));
+        assert!(!narrowed.allows(MODULE_LOAD_FILE));
 
         assert_eq!(
             authorize_production_desk(EVAL_KEY_EXPIRED).unwrap_err(),
