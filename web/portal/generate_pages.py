@@ -127,15 +127,15 @@ def get_template(state, court, spec, key, data):
 
         <!-- DOWNLOAD OPTIONS BAR -->
         <div class="dls">
-            <a href="https://download.accessparalegalservices.com/ap-multitool/windows/ap-multitool-v1.0.1-windows-x64.exe" class="dl-card" style="border: 2px solid var(--accent); background: rgba(40, 143, 79, 0.01);">
+            <a href="https://download.accessparalegalservices.com/ap-multitool/windows/ap-multitool-v1.0.2-windows-x64.exe" class="dl-card" style="border: 2px solid var(--accent); background: rgba(40, 143, 79, 0.01);">
                 <span class="ico">🪟</span>
                 <h4>Windows exe</h4>
-                <span style="color:#6B7280; font-size:0.85rem;">ap-multitool-v1.0.1-windows-x64.exe</span>
+                <span style="color:#6B7280; font-size:0.85rem;">ap-multitool-v1.0.2-windows-x64.exe. Offline .DAT and .OPT Load File Workbench.</span>
             </a>
-            <a href="https://download.accessparalegalservices.com/ap-multitool/macos/APMultitool_Setup_v1.0.1.dmg" class="dl-card">
+            <a href="https://download.accessparalegalservices.com/ap-multitool/macos/APMultitool_Setup_v1.0.2.dmg" class="dl-card">
                 <span class="ico">🍏</span>
                 <h4>macOS disk image</h4>
-                <span style="color:#6B7280; font-size:0.85rem;">APMultitool_Setup_v1.0.1.dmg</span>
+                <span style="color:#6B7280; font-size:0.85rem;">APMultitool_Setup_v1.0.2.dmg</span>
             </a>
             <div class="dl-card" style="opacity:0.5; cursor:not-allowed; border-color:#E5E7EB;">
                 <span class="ico">🐧</span>

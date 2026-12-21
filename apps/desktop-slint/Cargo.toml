@@ -1,6 +1,6 @@
 ﻿[package]
 name = "ap-desktop-slint"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 authors = ["Alan Woodyard"]
 description = "Access Paralegal desktop workstation. The Wave 1 production desk reads and writes local files for metadata scrubbing, Bates stamping, court preflight, local OCR text, and redaction certificates. Offline checks call bosun-core for streaming SHA-256 and raw Ed25519 verification."
@@ -14,7 +14,7 @@ name = "ap-desktop-slint"
 path = "src/main.rs"
 
 [dependencies]
-bosun-core = { path = "../../../marlinspike/crates/bosun-core" }
+bosun-core = { git = "https://github.com/Bosun-PKM-Tools/marlinspike.git", rev = "6d0059ee54c65880879286b1bc14d9caa33ad6a9" }
 slint = { version = "1.7", features = ["renderer-femtovg", "compat-1-2"] }
 rayon = "1.10"
 crossbeam-channel = "0.5"

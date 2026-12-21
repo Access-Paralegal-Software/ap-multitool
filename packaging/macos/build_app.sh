@@ -20,8 +20,8 @@
 
 set -euo pipefail
 
-APP_VERSION="${1:-1.0.1}"
-# Empty channel yields dist/APMultitool_Setup_v1.0.1.dmg.
+APP_VERSION="${1:-1.0.2}"
+# Empty channel yields dist/APMultitool_Setup_v1.0.2.dmg.
 # Pass a suffix such as -alpha1 as argument 2 when a channel build is required.
 # ${2-} keeps an explicit empty argument empty.
 RELEASE_CHANNEL="${2-}"

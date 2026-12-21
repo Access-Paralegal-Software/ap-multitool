@@ -1,8 +1,8 @@
 # build_windows.ps1 — Windows PyInstaller build automation script for APMultitool
-# Run this from the repository root: powershell -File scripts/build_windows.ps1 [-Version 1.0.1]
+# Run this from the repository root: powershell -File scripts/build_windows.ps1 [-Version 1.0.2]
 
 param(
-    [string]$Version = "1.0.1"
+    [string]$Version = "1.0.2"
 )
 
 function Test-Sha256SidecarBytes {

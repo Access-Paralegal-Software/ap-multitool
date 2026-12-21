@@ -27,7 +27,7 @@ wheels = [
 
 [[package]]
 name = "ap-core"
-version = "1.0.0"
+version = "1.0.2"
 source = { editable = "packages/ap-core" }
 dependencies = [
     { name = "cryptography" },
@@ -65,7 +65,7 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "ap-multitool-cli"
-version = "1.0.0"
+version = "1.0.2"
 source = { editable = "apps/cli" }
 dependencies = [
     { name = "ap-core" },
@@ -84,7 +84,7 @@ requires-dist = [
 
 [[package]]
 name = "ap-multitool-desktop"
-version = "1.0.0"
+version = "1.0.2"
 source = { editable = "apps/desktop" }
 dependencies = [
     { name = "ap-core" },

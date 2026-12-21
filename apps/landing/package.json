@@ -1,7 +1,7 @@
 {
   "name": "ap-multitool-landing",
   "type": "module",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "scripts": {
     "build": "astro build"
   },

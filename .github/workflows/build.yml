@@ -55,6 +55,9 @@ jobs:
         cd dist
         # Package as a standard Apple Disk Image (DMG)
         hdiutil create -volname "Access Paralegal PDF Merger" -srcfolder AccessParalegal.app -ov -format UDZO Access_Paralegal_Mac_Installer.dmg
+        python3 ../scripts/write_sha256_sidecar.py Access_Paralegal_Mac_Installer.dmg
+        echo "SHA-256 sidecar: Access_Paralegal_Mac_Installer.dmg.sha256"
+        echo "R2 checksum object: ap-multitool/macos/Access_Paralegal_Mac_Installer.dmg.sha256 in bucket ap-multitool-bucket"
 
     - name: Compile Standalone Binary (Linux)
       if: runner.os == 'Linux'
@@ -74,7 +77,7 @@ jobs:
         
         # Generate Debian Control file
         echo "Package: access-paralegal-pdf-merger" > deb_pkg/DEBIAN/control
-        echo "Version: 1.8.1" >> deb_pkg/DEBIAN/control
+        echo "Version: 1.0.2" >> deb_pkg/DEBIAN/control
         echo "Section: base" >> deb_pkg/DEBIAN/control
         echo "Priority: optional" >> deb_pkg/DEBIAN/control
         echo "Architecture: amd64" >> deb_pkg/DEBIAN/control
@@ -89,6 +92,9 @@ jobs:
         
         # Premium Upgrade: Compile standard Linux Debian Installer (.deb)
         dpkg-deb --build deb_pkg Access_Paralegal_Linux_Installer.deb
+        python3 ../scripts/write_sha256_sidecar.py Access_Paralegal_Linux_Installer.deb
+        echo "SHA-256 sidecar: Access_Paralegal_Linux_Installer.deb.sha256"
+        echo "R2 checksum object: ap-multitool/linux/Access_Paralegal_Linux_Installer.deb.sha256 in bucket ap-multitool-bucket"
 
     - name: Upload Build Artifacts
       uses: actions/upload-artifact@v4
@@ -96,4 +102,6 @@ jobs:
         name: ${{ matrix.os }}-build
         path: |
           dist/Access_Paralegal_Mac_Installer.dmg
+          dist/Access_Paralegal_Mac_Installer.dmg.sha256
           dist/Access_Paralegal_Linux_Installer.deb
+          dist/Access_Paralegal_Linux_Installer.deb.sha256

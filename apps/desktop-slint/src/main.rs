@@ -579,7 +579,7 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     #[cfg(target_os = "windows")]
-    center_window_on_primary_monitor("Access Paralegal // Legal Desktop Workstation v1.0.1");
+    center_window_on_primary_monitor("Access Paralegal // Legal Desktop Workstation v1.0.2");
 
     app.run()?;
     Ok(())

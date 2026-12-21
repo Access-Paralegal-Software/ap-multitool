@@ -1,4 +1,4 @@
-"""SHA-256 sidecar bytes for v1.0.1 Windows and macOS artifact names.
+"""SHA-256 sidecar bytes for v1.0.2 Windows and macOS artifact names.
 
 Author: Alan Woodyard.
 """
@@ -23,10 +23,10 @@ def load_writer():
 
 
 def test_sidecar_is_lf_utf8_without_bom(tmp_path):
-    windows = tmp_path / "ap-multitool-v1.0.1-windows-x64.exe"
-    macos = tmp_path / "APMultitool_Setup_v1.0.1.dmg"
-    windows.write_bytes(b"windows-v1.0.1")
-    macos.write_bytes(b"macos-v1.0.1")
+    windows = tmp_path / "ap-multitool-v1.0.2-windows-x64.exe"
+    macos = tmp_path / "APMultitool_Setup_v1.0.2.dmg"
+    windows.write_bytes(b"windows-v1.0.2")
+    macos.write_bytes(b"macos-v1.0.2")
     writer = load_writer()
     sums = tmp_path / "SHA256SUMS.txt"
     sidecars = writer.write_sidecars([windows, macos], sums_path=sums)
@@ -63,10 +63,10 @@ def test_release_notes_list_seat_and_firm_pack_prices():
         assert "per seat per year" in page
         assert "Firm Pack" in page
         assert "$30" not in page
-        assert "ap-multitool-v1.0.1-windows-x64.exe" in page
-        assert "APMultitool_Setup_v1.0.1.dmg" in page
-        assert "ap-multitool-v1.0.1-windows-x64.exe.sha256" in page
-        assert "APMultitool_Setup_v1.0.1.dmg.sha256" in page
+        assert "ap-multitool-v1.0.2-windows-x64.exe" in page
+        assert "APMultitool_Setup_v1.0.2.dmg" in page
+        assert "ap-multitool-v1.0.2-windows-x64.exe.sha256" in page
+        assert "APMultitool_Setup_v1.0.2.dmg.sha256" in page
         assert "APMultitool-windows-beta.exe" not in page
         assert "mailto:info@accessparalegalservices.com?subject=AP%20Multitool" not in page
         assert "checkout-links.js" in page

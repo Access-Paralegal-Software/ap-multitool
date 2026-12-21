@@ -213,7 +213,7 @@ checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
 name = "ap-desktop-slint"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "bosun-core",
  "chrono",
@@ -627,6 +627,7 @@ dependencies = [
 [[package]]
 name = "bosun-core"
 version = "0.1.0"
+source = "git+https://github.com/Bosun-PKM-Tools/marlinspike.git?rev=6d0059ee54c65880879286b1bc14d9caa33ad6a9#6d0059ee54c65880879286b1bc14d9caa33ad6a9"
 dependencies = [
  "ed25519-dalek",
  "serde",
