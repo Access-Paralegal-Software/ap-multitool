@@ -40,3 +40,4 @@ apps/landing/node_modules/
 # Wrangler local cache and temp
 .wrangler/cache/
 .wrangler/tmp/
+.wrangler/
