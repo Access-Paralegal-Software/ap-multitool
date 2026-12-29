@@ -14,7 +14,7 @@ name = "ap-desktop-slint"
 path = "src/main.rs"
 
 [dependencies]
-bosun-core = { git = "https://github.com/Bosun-PKM-Tools/marlinspike.git", rev = "6d0059ee54c65880879286b1bc14d9caa33ad6a9" }
+bosun-core = { git = "https://github.com/Bosun-PKM-Tools/marlinspike.git", rev = "e230a58b9c4d1c048f5ccd0ec1e65654cd572037" }
 slint = { version = "1.7", features = ["renderer-femtovg", "compat-1-2"] }
 rayon = "1.10"
 crossbeam-channel = "0.5"
