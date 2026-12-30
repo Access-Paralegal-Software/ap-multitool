@@ -1,8 +1,10 @@
-/* Checkout constants for the v1.0.1 price list.
+/* Checkout constants for the v1.0.2 price list.
    Seat is 199 USD per seat per year. Firm Pack is 1199 USD.
+   Vertical landing pages reuse the v1.0.2 binary and existing presets.
    Seat and Firm Pack use live Stripe Payment Links.
+   Vertical checkout URLs remain empty until verified live links exist.
    Do not store a test checkout URL in this file.
-   Author: Alan Woodyard.
+   Author: Alan Woodyard / Access Paralegal Services.
 */
 (function () {
   var ALLOWED_HOSTS = {
@@ -68,6 +70,20 @@
     firmPack: {
       amountUsd: 1199,
       url: "https://buy.stripe.com/dRm6oJa1e3Mh52DddNejK01"
+    },
+    insuranceClaimPackets: {
+      minAmountUsd: 199,
+      maxAmountUsd: 249,
+      period: "year",
+      standardUrl: "",
+      deskUrl: ""
+    },
+    constructionCloseoutBinders: {
+      minAmountUsd: 249,
+      maxAmountUsd: 499,
+      period: "year",
+      standardUrl: "",
+      deskUrl: ""
     }
   };
 
@@ -116,6 +132,30 @@
       checkout.firmPack.url,
       "Buy the Firm Pack",
       "Firm Pack checkout is not published"
+    );
+    wire(
+      "btn-insurance-standard",
+      checkout.insuranceClaimPackets.standardUrl,
+      "Buy Standard Seat",
+      "Insurance Claim Packets checkout is not published"
+    );
+    wire(
+      "btn-insurance-desk",
+      checkout.insuranceClaimPackets.deskUrl,
+      "Buy Claims Desk Seat",
+      "Claims Desk checkout is not published"
+    );
+    wire(
+      "btn-construction-standard",
+      checkout.constructionCloseoutBinders.standardUrl,
+      "Buy Standard Closeout Seat",
+      "Closeout Binders checkout is not published"
+    );
+    wire(
+      "btn-construction-desk",
+      checkout.constructionCloseoutBinders.deskUrl,
+      "Buy Project Team Seat",
+      "Project Team checkout is not published"
     );
   }
 
