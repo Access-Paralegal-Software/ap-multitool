@@ -1,7 +1,11 @@
 [licenses]
-# Explicitly allowed SPDX license expressions.
-# All other licenses are denied by default, including copyleft licenses:
-# GPL-2.0, GPL-3.0, AGPL-3.0, LGPL-2.1, LGPL-3.0.
+# Explicitly allowed permissive SPDX license expressions.
+# All other licenses are denied by default and flagged for legal/distribution review,
+# including copyleft and custom-exception licenses:
+# - AGPL-3.0, GPL-2.0, GPL-3.0, GPL-3.0-only
+# - LGPL-2.1, LGPL-3.0
+# - MPL-2.0 (e.g., transitive `option-ext` via `dirs`)
+# - Slint licensing exceptions (`GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`)
 allow = [
     "MIT",
     "Apache-2.0",
