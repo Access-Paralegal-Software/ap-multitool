@@ -1,0 +1,99 @@
+AP Multitool (Access Paralegal) — Third-Party Software Notices
+Copyright (c) 2026 Alan Woodyard / Access Paralegal Software. All Rights Reserved.
+
+The AP Multitool application source code and compiled binaries are proprietary
+software governed by the LICENSE file at the repository root.
+
+This NOTICE file documents third-party open-source components compiled into or
+shipped alongside release installers, archives, and bundles (see ap.spec,
+apps/desktop-slint/Cargo.toml, apps/desktop-slint/Cargo.lock, pyproject.toml,
+uv.lock, and packaging/).
+
+===============================================================================
+1. Audit Summary: Montserrat & pdfium-render
+===============================================================================
+
+- Montserrat (SIL Open Font License 1.1):
+  NOT bundled in this repository, apps/desktop-slint/ui/, or release
+  installers/zips. apps/desktop-slint/ui/app.slint specifies the system font
+  `default-font-family: "Segoe UI";`. No SIL OFL 1.1 attribution is required
+  for current release artifacts.
+
+- pdfium-render (BSD-3-Clause + FreeType / libpng / libjpeg-turbo / OpenJPEG):
+  NOT present in apps/desktop-slint/Cargo.lock, packaging scripts, or release
+  installers/zips. (docs/handoffs/ho_0004_b3cc0518_arch-foundation.md mentions
+  `pypdfium2` only as a future thumbnail-preview evaluation candidate.)
+
+- Release archive check:
+  dist/AP-Multitool-v1.0-Win64.zip contains `ap-desktop.exe`, `ap.exe`, and
+  `QUICKSTART.txt`.
+
+===============================================================================
+2. Rust Desktop Application (apps/desktop-slint — Cargo.lock)
+===============================================================================
+
+Direct runtime dependencies compiled into `ap-desktop-slint` (version 1.0.2):
+
+- lopdf 0.34.0
+  License: MIT
+  Source: https://crates.io/crates/lopdf
+  Checksum (Cargo.lock): c5c8ecfc6c72051981c0459f75ccc585e7ff67c70829560cda8e647882a9abff
+
+- slint 1.18.1 (with `renderer-femtovg`, `compat-1-2`), slint-build 1.18.1,
+  i-slint-renderer-femtovg 1.18.1
+  License: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0
+  (See upstream Slint licensing terms applicable to your distribution tier.)
+  Source: https://slint.dev / https://crates.io/crates/slint
+
+- femtovg 0.27.0
+  License: MIT OR Apache-2.0
+  Source: https://crates.io/crates/femtovg
+
+- bosun-core 0.1.0
+  Source: https://github.com/Bosun-PKM-Tools/marlinspike.git (rev e230a58b9c4d1c048f5ccd0ec1e65654cd572037)
+  Notice: First-party / internal Bosun core dependency (streaming SHA-256 and Ed25519 checks).
+
+- rayon 1.12.0 — MIT OR Apache-2.0
+- crossbeam-channel 0.5.17 — MIT OR Apache-2.0
+- rfd 0.14.1 — MIT
+- ed25519-dalek 2.2.0 — BSD-3-Clause
+- chrono 0.4.45 — MIT OR Apache-2.0
+- serde 1.0.229 — MIT OR Apache-2.0
+- serde_json 1.0.151 — MIT OR Apache-2.0
+- dirs 5.0.1 — MIT OR Apache-2.0
+- webbrowser 1.2.4 — MIT OR Apache-2.0
+
+Test/dev dependency (not linked into release binaries):
+- sha2 0.10.9 — MIT OR Apache-2.0
+
+Full transitive Rust dependency metadata and checksums are pinned in
+apps/desktop-slint/Cargo.lock.
+
+===============================================================================
+3. Python Core, CLI & Packaging (uv.lock / ap.spec / packaging/)
+===============================================================================
+
+Third-party Python packages pinned in uv.lock and/or collected by PyInstaller
+(ap.spec, packaging/windows/prepare_bundle.ps1, packaging/macos/build_app.sh):
+
+- pypdf 6.16.2 — BSD-3-Clause
+- reportlab 5.0.1 — BSD-3-Clause
+- pikepdf 10.12.0 — MPL-2.0 (bundles/links qpdf — Apache-2.0)
+- python-docx 1.2.0 — MIT
+- openpyxl 3.1.5 — MIT
+- lxml 6.1.2 — BSD-3-Clause
+- pillow 12.3.0 — MIT-CMU
+- cryptography 50.0.1 — Apache-2.0 OR BSD-3-Clause
+- requests 2.34.2 — Apache-2.0
+- html2text 2025.4.15 — GPL-3.0-or-later
+- pywin32 312 (Windows only) — PSF-2.0
+- click 8.5.0 — BSD-3-Clause
+- rich 15.0.0 — MIT
+- extract-msg (listed as hidden import in ap.spec) — GPL-3.0-or-later
+- PyInstaller 6.22.2 (freezer/bootloader) — GPL-2.0-or-later WITH Bootloader-exception
+- PySide6 6.11.2 (legacy Qt desktop bundle; excluded in ap.spec) — LGPL-3.0-only OR Commercial
+
+Note on copyleft dependencies:
+Verify compliance obligations for MPL-2.0 (`pikepdf`), GPL-3.0 (`html2text`,
+`extract-msg`), LGPL-3.0 (`PySide6`, if distributed), and Slint licensing when
+publishing or updating release binaries.
