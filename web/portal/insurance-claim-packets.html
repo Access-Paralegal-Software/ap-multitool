@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Prepare Insurance Claim Packets locally with AP Multitool v1.0.2. Zero-upload processing, .DAT and .OPT loadfiles, and signed SHA-256 receipts. Alan Woodyard / Access Paralegal Services.">
+    <title>Insurance Claim Packets | AP Multitool v1.0.2</title>
+    <link rel="icon" type="image/png" href="assets/suite_logo.png">
+    <link rel="stylesheet" href="styles.css">
+    <script defer src="/stats/script.js" data-website-id="66a6e7bc-eae4-41df-939f-698d428a7330" data-host-url="/stats"></script>
+    <script src="checkout-links.js"></script>
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://software.accessparalegalservices.com/insurance-claim-packets.html" />
+    <meta property="og:title" content="Insurance Claim Packets | AP Multitool v1.0.2" />
+    <meta property="og:description" content="Offline claim packet compilation with .DAT and .OPT loadfiles, zero-upload local processing, and signed SHA-256 receipts by Alan Woodyard / Access Paralegal Services." />
+    <meta property="og:image" content="https://software.accessparalegalservices.com/og-image.png" />
+</head>
+<body>
+
+    <div class="container">
+        <nav aria-label="Primary navigation">
+            <a href="/" class="logo">
+                <img src="assets/logo.png" alt="Access Paralegal Services Monogram">
+                <span>APMULTITOOL</span>
+            </a>
+            <div class="nav-links">
+                <a href="/" class="nav-link">Home</a>
+                <a href="construction-closeout-binders.html" class="nav-link">Closeout Binders</a>
+                <a href="faq.html" class="nav-link">FAQ</a>
+                <span class="badge">v1.0.2</span>
+            </div>
+        </nav>
+    </div>
+
+    <div class="container">
+        <header class="vertical-hero">
+            <div class="hero-content">
+                <span class="eyebrow">Insurance Claim Packets</span>
+                <h1>Build Claim Packets <span>Without Uploads</span></h1>
+                <p class="hero-subtitle">
+                    Reuses the AP Multitool v1.0.2 Rust binary and existing presets to assemble claim records, emails, photos, and estimates on your local workstation. Validate and emit Concordance <span class="file-code">.DAT</span> and Opticon <span class="file-code">.OPT</span> loadfiles with signed SHA-256 receipts.
+                </p>
+                <div class="cta-group">
+                    <a href="#pricing" class="btn btn-primary">View annual pricing</a>
+                    <a href="#downloads" class="btn btn-secondary">Download v1.0.2</a>
+                </div>
+                <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.9rem;">
+                    Annual plans from $199 to $249 per year. Author: Alan Woodyard / Access Paralegal Services.
+                </p>
+            </div>
+
+            <aside class="spec-panel" aria-label="Packet specifications">
+                <h2>Built on v1.0.2 local tooling</h2>
+                <ul class="spec-list">
+                    <li><strong>Zero-upload local processing:</strong> Policy files, adjuster notes, medical bills, and photos stay on your computer.</li>
+                    <li><strong>.DAT and .OPT loadfiles:</strong> Validate column drift, page breaks, and missing file paths, then emit Concordance <span class="file-code">.DAT</span> and Opticon <span class="file-code">.OPT</span> files offline.</li>
+                    <li><strong>Signed SHA-256 receipts:</strong> Record input and output SHA-256 digests with an offline Ed25519 attestation receipt after local processing.</li>
+                    <li><strong>Existing presets reused:</strong> Use the same v1.0.2 desktop binary for Bates numbering, email attachment harvesting, and grayscale size reduction.</li>
+                </ul>
+            </aside>
+        </header>
+    </div>
+
+    <section class="workflow-section">
+        <div class="container">
+            <div class="section-title">
+                <h2>Local workflow for claim files</h2>
+                <p style="color: var(--text-muted);">Four repeatable steps run on your workstation with zero file uploads to Access Paralegal Services servers.</p>
+            </div>
+            <div class="workflow-grid">
+                <div class="step-card">
+                    <div class="step-number">1</div>
+                    <h3>Gather claim records</h3>
+                    <p>Drop native <span class="file-code">.EML</span> and <span class="file-code">.MSG</span> correspondence, PDFs, estimates, and images into one local job folder.</p>
+                </div>
+                <div class="step-card">
+                    <div class="step-number">2</div>
+                    <h3>Apply existing presets</h3>
+                    <p>Run the v1.0.2 Rust engine to merge files, scrub standard metadata fields, flatten Bates numbers into the page stream, and reduce oversized scans.</p>
+                </div>
+                <div class="step-card">
+                    <div class="step-number">3</div>
+                    <h3>Validate .DAT and .OPT loadfiles</h3>
+                    <p>Check UTF-8, UTF-16LE, or Windows-1252 loadfiles for Bates gaps, family range breaks, and missing relative paths before sending a packet.</p>
+                </div>
+                <div class="step-card">
+                    <div class="step-number">4</div>
+                    <h3>Keep signed SHA-256 receipts</h3>
+                    <p>Save the production index and offline Ed25519 signed SHA-256 receipt alongside the finished claim packet for your internal audit trail.</p>
+                </div>
+            </div>
+
+            <div class="boundary-note">
+                <strong>Scope and review responsibility:</strong> AP Multitool processes files locally and produces technical SHA-256 receipts and loadfile checks. It does not determine privilege, policy coverage, or evidentiary rules. The reviewing attorney, adjuster, or claims lead remains responsible for the final review of all redactions, attachments, and carrier or court filing rules before any packet leaves your office.
+            </div>
+        </div>
+    </section>
+
+    <section class="pricing" id="pricing">
+        <div class="container">
+            <div class="section-title" style="margin-bottom: 3rem;">
+                <h2>Insurance Claim Packets pricing</h2>
+                <p style="color: var(--text-muted);">Annual workstation licensing by Alan Woodyard / Access Paralegal Services. Reuses the v1.0.2 Rust binary.</p>
+            </div>
+
+            <div class="pricing-grid">
+                <div class="pricing-card">
+                    <h3 style="font-family: 'Outfit'; font-size: 1.6rem; margin-bottom: 0.5rem;">Standard Seat</h3>
+                    <p style="font-size: 0.9rem; color: var(--text-muted); max-width: 420px; margin: 0 auto; line-height: 1.6;">
+                        One workstation seat for solo adjusters, claim specialists, and paralegals assembling local claim packets.
+                    </p>
+                    <div class="price-text">$199</div>
+                    <div class="price-subtext">per year</div>
+                    <hr style="border: none; border-top: 1px solid #E5E7EB;">
+                    <ul class="pricing-features-list">
+                        <li>AP Multitool v1.0.2 local Rust binary</li>
+                        <li>Existing Bates and claim packet presets</li>
+                        <li>Offline .DAT and .OPT loadfile validation</li>
+                        <li>Signed SHA-256 processing receipts</li>
+                    </ul>
+                    <a class="btn btn-primary" id="btn-insurance-standard" aria-disabled="true" style="width: 100%; justify-content: center; padding: 1rem;">
+                        Insurance Claim Packets checkout is not published
+                    </a>
+                    <p class="purchase-disclosure">Read the <a href="/terms.html">Terms of Service</a> and <a href="/privacy.html">Privacy Policy</a> before purchasing.</p>
+                </div>
+
+                <div class="pricing-card">
+                    <h3 style="font-family: 'Outfit'; font-size: 1.6rem; margin-bottom: 0.5rem;">Claims Desk Seat</h3>
+                    <p style="font-size: 0.9rem; color: var(--text-muted); max-width: 420px; margin: 0 auto; line-height: 1.6;">
+                        One workstation seat with priority email support for recurring carrier submissions and high-volume claim packets.
+                    </p>
+                    <div class="price-text">$249</div>
+                    <div class="price-subtext">per year</div>
+                    <hr style="border: none; border-top: 1px solid #E5E7EB;">
+                    <ul class="pricing-features-list">
+                        <li>Everything in Standard Seat</li>
+                        <li>Concordance .DAT and Opticon .OPT emit checks</li>
+                        <li>Offline Ed25519 receipt verification workflow</li>
+                        <li>Zero-upload local processing with email support</li>
+                    </ul>
+                    <a class="btn btn-primary" id="btn-insurance-desk" aria-disabled="true" style="width: 100%; justify-content: center; padding: 1rem;">
+                        Claims Desk checkout is not published
+                    </a>
+                    <p class="purchase-disclosure">Read the <a href="/terms.html">Terms of Service</a> and <a href="/privacy.html">Privacy Policy</a> before purchasing.</p>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <section class="downloads" id="downloads">
+        <div class="container">
+            <div class="section-title">
+                <h2>Download v1.0.2</h2>
+                <p style="color: var(--text-muted);">Verify the SHA-256 sidecar file before running an installer.</p>
+            </div>
+            <div class="download-grid">
+                <a href="https://download.accessparalegalservices.com/ap-multitool/windows/ap-multitool-v1.0.2-windows-x64.exe" class="dl-card">
+                    <h4>Windows installer</h4>
+                    <p style="font-size: 0.85rem; margin-bottom: 1rem; color: var(--text-muted);">Windows 10 and 11, 64-bit</p>
+                    <span class="file-info">ap-multitool-v1.0.2-windows-x64.exe</span>
+                </a>
+                <a href="https://download.accessparalegalservices.com/ap-multitool/macos/APMultitool_Setup_v1.0.2.dmg" class="dl-card">
+                    <h4>macOS disk image</h4>
+                    <p style="font-size: 0.85rem; margin-bottom: 1rem; color: var(--text-muted);">Apple Silicon and Intel</p>
+                    <span class="file-info">APMultitool_Setup_v1.0.2.dmg</span>
+                </a>
+            </div>
+            <p style="text-align: center; margin-top: 1.5rem; font-size: 0.85rem; color: var(--text-muted);">
+                SHA-256 sidecars:
+                <a href="https://download.accessparalegalservices.com/ap-multitool/windows/ap-multitool-v1.0.2-windows-x64.exe.sha256">Windows .sha256</a>
+                |
+                <a href="https://download.accessparalegalservices.com/ap-multitool/macos/APMultitool_Setup_v1.0.2.dmg.sha256">macOS .sha256</a>
+            </p>
+        </div>
+    </section>
+
+    <footer>
+        <div class="container">
+            <p>Copyright 2026 Alan Woodyard / Access Paralegal Services. All rights reserved.</p>
+            <p class="legal-links">
+                <a href="/">Home</a>
+                <a href="/construction-closeout-binders.html">Construction Closeout Binders</a>
+                <a href="/terms.html">Terms of Service</a>
+                <a href="/privacy.html">Privacy Policy</a>
+            </p>
+            <p style="margin-top: 0.5rem; font-size: 0.78rem; color: #6B7280;">
+                100% local document processing with zero file uploads to Access Paralegal Services servers. Author: Alan Woodyard / Access Paralegal Services.
+            </p>
+        </div>
+    </footer>
+
+</body>
+</html>
