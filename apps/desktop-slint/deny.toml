@@ -1,20 +1,60 @@
 [licenses]
 # Explicitly allowed permissive SPDX license expressions.
 # All other licenses are denied by default and flagged for legal/distribution review,
-# including copyleft and custom-exception licenses:
+# including copyleft licenses:
 # - AGPL-3.0, GPL-2.0, GPL-3.0, GPL-3.0-only
 # - LGPL-2.1, LGPL-3.0
-# - MPL-2.0 (e.g., transitive `option-ext` via `dirs`)
-# - Slint licensing exceptions (`GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`)
 allow = [
     "MIT",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0",
     "Unicode-3.0",
     "Zlib",
     "Unlicense",
     "ISC",
+    # Slint crates are dual/tri-licensed under:
+    # GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0.
+    # Allowing the Slint Royalty-free license satisfies the OR expression without
+    # permitting GPL-3.0-only.
+    "LicenseRef-Slint-Royalty-free-2.0",
 ]
 confidence-threshold = 0.8
+
+# Targeted waiver for transitive `option-ext` (via `dirs-sys` -> `dirs`),
+# which is licensed under MPL-2.0 (weak file-level copyleft).
+[[licenses.exceptions]]
+crate = "option-ext"
+allow = ["MPL-2.0"]
+
+# Clarify the proprietary license of the local `ap-desktop-slint` crate
+# (see repository root LICENSE) and waive it via an explicit crate exception.
+[[licenses.clarify]]
+crate = "ap-desktop-slint"
+expression = "LicenseRef-Access-Paralegal-Proprietary"
+license-files = []
+
+[[licenses.exceptions]]
+crate = "ap-desktop-slint"
+allow = ["LicenseRef-Access-Paralegal-Proprietary"]
+
+[bans]
+# Explicitly ban AGPL/copyleft or external PDF/OCR dependency wrappers:
+# PyMuPDF, MuPDF, Ghostscript, Poppler, Marker, Surya, MinerU.
+multiple-versions = "allow"
+wildcards = "allow"
+deny = [
+    { name = "pymupdf" },
+    { name = "mupdf" },
+    { name = "mupdf-sys" },
+    { name = "ghostscript" },
+    { name = "ghostscript-sys" },
+    { name = "poppler" },
+    { name = "poppler-rs" },
+    { name = "poppler-sys" },
+    { name = "marker" },
+    { name = "surya" },
+    { name = "mineru" },
+]
