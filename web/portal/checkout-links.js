@@ -1,8 +1,7 @@
 /* Checkout constants for the v1.0.2 price list.
    Seat is 199 USD per seat per year. Firm Pack is 1199 USD.
    Vertical landing pages reuse the v1.0.2 binary and existing presets.
-   Seat and Firm Pack use live Stripe Payment Links.
-   Vertical checkout URLs remain empty until verified live links exist.
+   Seat, Firm Pack, and vertical tiers use live Stripe Payment Links.
    Do not store a test checkout URL in this file.
    Author: Alan Woodyard / Access Paralegal Services.
 */
@@ -75,15 +74,19 @@
       minAmountUsd: 199,
       maxAmountUsd: 249,
       period: "year",
-      standardUrl: "",
-      deskUrl: ""
+      standardPriceId: "price_1UtCg4PVFewIXhzNU2TVugjZ",
+      deskPriceId: "price_1UtCg4PVFewIXhzNIrfOQ7Mn",
+      standardUrl: "https://buy.stripe.com/9B628t5KYbeJ8ePb5FejK02",
+      deskUrl: "https://buy.stripe.com/00w7sN8Xa6Yt66HgpZejK03"
     },
     constructionCloseoutBinders: {
       minAmountUsd: 249,
       maxAmountUsd: 499,
       period: "year",
-      standardUrl: "",
-      deskUrl: ""
+      standardPriceId: "price_1UtCg5PVFewIXhzNXdCQ7NgC",
+      deskPriceId: "price_1UtCg5PVFewIXhzNFxeWQzlk",
+      standardUrl: "https://buy.stripe.com/14A7sN8Xa82xamX2z9ejK04",
+      deskUrl: "https://buy.stripe.com/cNibJ3fly3Mh2UvflVejK05"
     }
   };
 

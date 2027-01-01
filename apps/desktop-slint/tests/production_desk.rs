@@ -15,8 +15,11 @@ use ap_desktop_slint::production_desk::metadata_scrubber::{
     audit_for_scrub, scrub_pdf_bytes, ScrubReport,
 };
 use ap_desktop_slint::production_desk::preflight_ocr::{
-    apply_local_ocr, audit_for_ocr, audit_for_preflight, authorize_preflight, inspect_pdf,
-    PageText, PreflightRequest,
+    apply_local_ocr, audit_for_ocr, audit_for_preflight, authorize_preflight,
+    detect_frcp_review_leads, inspect_pdf, AppleVisionOcrEngine, FrcpCategory, OcrBackend,
+    OcrBoundingBox, OcrEngine, OcrRuntimeOptions, OcrSpan, OcrsRtenEngine, PageText,
+    PdfiumRasterizer, PreflightRequest, Tier3CliOcrEngine, WindowsMediaOcrEngine,
+    FRCP_NON_CERTIFICATION_WARNING,
 };
 use ap_desktop_slint::production_desk::redaction_cert::{
     audit_for_redaction, authorize_redaction, certificate_pdf, redact_pdf_bytes, text_inside_boxes,
@@ -1524,4 +1527,191 @@ fn duplicate_paths_and_equal_length_read_back_stay_local() {
     );
     assert!(!output.exists());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ocr_backends_and_frcp_review_leads_enforce_non_certification() {
+    assert_eq!(OcrBackend::WindowsMediaOcr.tier(), 1);
+    assert_eq!(OcrBackend::AppleVision.tier(), 1);
+    assert_eq!(OcrBackend::OcrsRten.tier(), 2);
+    assert_eq!(OcrBackend::Tesseract55.tier(), 3);
+    assert_eq!(OcrBackend::RapidOcr.tier(), 3);
+
+    let tier3_default = Tier3CliOcrEngine::tesseract(OcrRuntimeOptions::default());
+    assert!(!tier3_default.is_available());
+    let tier3_err = tier3_default
+        .recognize_png_bytes(1, b"png")
+        .unwrap_err()
+        .to_string();
+    assert!(tier3_err.contains("explicit opt-in"));
+
+    let tier2 = OcrsRtenEngine::default();
+    assert!(!tier2.is_available());
+
+    let apple = AppleVisionOcrEngine;
+    if cfg!(not(target_os = "macos")) {
+        assert!(!apple.is_available());
+    }
+
+    let pdfium = PdfiumRasterizer::default();
+    let pdfium_err = pdfium
+        .rasterize_pdf_pages(&sample_pdf(), 150)
+        .unwrap_err()
+        .to_string();
+    assert!(pdfium_err.contains("lopdf 0.34.0"));
+
+    let spans = vec![
+        OcrSpan {
+            text: "Taxpayer SSN 123-45-6789 and EIN 12-3456789".to_string(),
+            page: 1,
+            bounding_box: OcrBoundingBox {
+                x: 10.0,
+                y: 20.0,
+                width: 220.0,
+                height: 16.0,
+            },
+        },
+        OcrSpan {
+            text: "Acct # 4412-8890-1123 DOB 04/19/1988".to_string(),
+            page: 1,
+            bounding_box: OcrBoundingBox {
+                x: 10.0,
+                y: 44.0,
+                width: 250.0,
+                height: 16.0,
+            },
+        },
+        OcrSpan {
+            text: "Minor child Emma Johnson born January 15, 2014".to_string(),
+            page: 2,
+            bounding_box: OcrBoundingBox {
+                x: 12.0,
+                y: 60.0,
+                width: 260.0,
+                height: 16.0,
+            },
+        },
+    ];
+    let leads = detect_frcp_review_leads(&spans, &["Emma Johnson".to_string()]);
+    assert!(leads.iter().any(|l| l.category == FrcpCategory::SsnOrTin));
+    assert!(leads
+        .iter()
+        .any(|l| l.category == FrcpCategory::AccountNumber));
+    assert!(leads
+        .iter()
+        .any(|l| l.category == FrcpCategory::FullBirthDate));
+    assert!(leads.iter().any(|l| l.category == FrcpCategory::MinorName));
+    assert!(!leads.is_empty());
+    for lead in &leads {
+        assert!(lead.review_lead_only);
+        assert_eq!(lead.warning, FRCP_NON_CERTIFICATION_WARNING);
+    }
+}
+
+#[test]
+fn benchmark_20page_ocr_fixture_per_tier_recall_and_latency() {
+    let fixture_dir = std::env::temp_dir().join("ap-ocr-20page");
+    if !fixture_dir.exists() {
+        eprintln!(
+            "Skipping 20-page OCR benchmark: {} not present.",
+            fixture_dir.display()
+        );
+        return;
+    }
+
+    let mut pages = Vec::new();
+    for page_num in 1..=20u32 {
+        let path = fixture_dir.join(format!("page_{page_num:02}.png"));
+        if path.exists() {
+            let bytes = fs::read(&path).expect("read fixture page");
+            pages.push((page_num, bytes));
+        }
+    }
+    assert_eq!(pages.len(), 20, "expected 20 PNG pages in ap-ocr-20page");
+
+    let minor_names = vec![
+        "Emma Johnson".to_string(),
+        "Liam Miller".to_string(),
+        "Ava Davis".to_string(),
+    ];
+
+    // Tier 1: Windows.Media.Ocr (or Apple Vision on macOS)
+    let tier1_win = WindowsMediaOcrEngine;
+    if tier1_win.is_available() {
+        let started = std::time::Instant::now();
+        let mut all_spans = Vec::new();
+        let mut pages_with_text = 0u32;
+        for (page_num, png_bytes) in &pages {
+            if let Ok(spans) = tier1_win.recognize_png_bytes(*page_num, png_bytes) {
+                if !spans.is_empty() {
+                    pages_with_text += 1;
+                }
+                all_spans.extend(spans);
+            }
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let leads = detect_frcp_review_leads(&all_spans, &minor_names);
+        for lead in &leads {
+            assert!(lead.review_lead_only);
+            assert_eq!(lead.warning, FRCP_NON_CERTIFICATION_WARNING);
+        }
+        let ssn_leads = leads
+            .iter()
+            .filter(|l| l.category == FrcpCategory::SsnOrTin)
+            .count();
+        let acct_leads = leads
+            .iter()
+            .filter(|l| l.category == FrcpCategory::AccountNumber)
+            .count();
+        let dob_leads = leads
+            .iter()
+            .filter(|l| l.category == FrcpCategory::FullBirthDate)
+            .count();
+        let minor_leads = leads
+            .iter()
+            .filter(|l| l.category == FrcpCategory::MinorName)
+            .count();
+        let page_recall = f64::from(pages_with_text) / 20.0;
+        println!(
+            "[OCR Benchmark] Tier 1 ({}): pages_with_text={}/20 (recall={:.2}), spans={}, total_ms={:.2}, ms_per_page={:.2}, leads={} (ssn={}, acct={}, dob={}, minor={}) [review_lead_only=true; not 100% coverage]",
+            tier1_win.backend().name(),
+            pages_with_text,
+            page_recall,
+            all_spans.len(),
+            elapsed_ms,
+            elapsed_ms / 20.0,
+            leads.len(),
+            ssn_leads,
+            acct_leads,
+            dob_leads,
+            minor_leads,
+        );
+        assert!(pages_with_text > 0, "Tier 1 should extract text from fixture pages");
+    } else {
+        println!(
+            "[OCR Benchmark] Tier 1 ({}): unavailable on this host",
+            tier1_win.backend().name()
+        );
+    }
+
+    // Tier 2: ocrs / rten (feature-gated)
+    let tier2 = OcrsRtenEngine::default();
+    println!(
+        "[OCR Benchmark] Tier 2 ({}): compiled={}, available={} (recall=N/A, latency=N/A)",
+        tier2.backend().name(),
+        tier2.backend().is_compiled(),
+        tier2.is_available()
+    );
+
+    // Tier 3: Tesseract 5.5 / RapidOCR (explicit opt-in)
+    let tier3 = Tier3CliOcrEngine::tesseract(OcrRuntimeOptions {
+        allow_tier3_fallback: true,
+        ..Default::default()
+    });
+    println!(
+        "[OCR Benchmark] Tier 3 ({}): compiled={}, available={} (recall=N/A, latency=N/A)",
+        tier3.backend().name(),
+        tier3.backend().is_compiled(),
+        tier3.is_available()
+    );
 }

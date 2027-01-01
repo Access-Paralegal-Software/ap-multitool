@@ -229,6 +229,7 @@ dependencies = [
  "slint",
  "slint-build",
  "webbrowser",
+ "windows",
 ]
 
 [[package]]

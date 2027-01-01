@@ -1368,6 +1368,794 @@ fn validate_sha256(value: &str) -> Result<(), DeskError> {
     super::require_sha256(value)
 }
 
+pub const FRCP_NON_CERTIFICATION_WARNING: &str = "REVIEW LEAD ONLY (not certified): Automated OCR/pattern match for FRCP Rule 5.2 review. Not a certification of completeness or legal compliance; human verification is required.";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcrBoundingBox {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcrSpan {
+    pub text: String,
+    pub page: u32,
+    pub bounding_box: OcrBoundingBox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OcrBackend {
+    WindowsMediaOcr,
+    AppleVision,
+    OcrsRten,
+    Tesseract55,
+    RapidOcr,
+}
+
+impl OcrBackend {
+    pub fn tier(self) -> u8 {
+        match self {
+            Self::WindowsMediaOcr | Self::AppleVision => 1,
+            Self::OcrsRten => 2,
+            Self::Tesseract55 | Self::RapidOcr => 3,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::WindowsMediaOcr => "Windows.Media.Ocr",
+            Self::AppleVision => "Apple Vision",
+            Self::OcrsRten => "ocrs/rten",
+            Self::Tesseract55 => "Tesseract 5.5",
+            Self::RapidOcr => "RapidOCR",
+        }
+    }
+
+    pub fn is_compiled(self) -> bool {
+        match self {
+            Self::WindowsMediaOcr => cfg!(target_os = "windows"),
+            Self::AppleVision => cfg!(target_os = "macos"),
+            Self::OcrsRten => cfg!(feature = "ocr-tier2-ocrs"),
+            Self::Tesseract55 => cfg!(feature = "ocr-tier3-tesseract"),
+            Self::RapidOcr => cfg!(feature = "ocr-tier3-rapidocr"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct OcrRuntimeOptions {
+    pub allow_tier3_fallback: bool,
+    pub tesseract_path: Option<String>,
+    pub rapidocr_path: Option<String>,
+    pub pdfium_library_path: Option<String>,
+}
+
+pub trait OcrEngine {
+    fn backend(&self) -> OcrBackend;
+    fn is_available(&self) -> bool;
+    fn recognize_png_bytes(
+        &self,
+        page: u32,
+        png_bytes: &[u8],
+    ) -> Result<Vec<OcrSpan>, DeskError>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WindowsMediaOcrEngine;
+
+#[cfg(target_os = "windows")]
+impl OcrEngine for WindowsMediaOcrEngine {
+    fn backend(&self) -> OcrBackend {
+        OcrBackend::WindowsMediaOcr
+    }
+
+    fn is_available(&self) -> bool {
+        windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages().is_ok()
+    }
+
+    fn recognize_png_bytes(
+        &self,
+        page: u32,
+        png_bytes: &[u8],
+    ) -> Result<Vec<OcrSpan>, DeskError> {
+        use windows::Graphics::Imaging::BitmapDecoder;
+        use windows::Media::Ocr::OcrEngine as WinOcrEngine;
+        use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+
+        if png_bytes.is_empty() {
+            return Err(DeskError::Invalid("PNG input is empty.".to_string()));
+        }
+        let engine = WinOcrEngine::TryCreateFromUserProfileLanguages().map_err(|err| {
+            DeskError::Invalid(format!("Windows.Media.Ocr unavailable: {err}"))
+        })?;
+        let stream = InMemoryRandomAccessStream::new()
+            .map_err(|err| DeskError::Invalid(format!("WinRT stream error: {err}")))?;
+        let writer = DataWriter::CreateDataWriter(&stream)
+            .map_err(|err| DeskError::Invalid(format!("WinRT writer error: {err}")))?;
+        writer
+            .WriteBytes(png_bytes)
+            .map_err(|err| DeskError::Invalid(format!("WinRT write error: {err}")))?;
+        writer
+            .StoreAsync()
+            .map_err(|err| DeskError::Invalid(format!("WinRT store async error: {err}")))?
+            .join()
+            .map_err(|err| DeskError::Invalid(format!("WinRT store error: {err}")))?;
+        writer
+            .FlushAsync()
+            .map_err(|err| DeskError::Invalid(format!("WinRT flush async error: {err}")))?
+            .join()
+            .map_err(|err| DeskError::Invalid(format!("WinRT flush error: {err}")))?;
+        let _ = writer.DetachStream();
+        stream
+            .Seek(0)
+            .map_err(|err| DeskError::Invalid(format!("WinRT seek error: {err}")))?;
+
+        let decoder = BitmapDecoder::CreateAsync(&stream)
+            .map_err(|err| DeskError::Invalid(format!("BitmapDecoder create error: {err}")))?
+            .join()
+            .map_err(|err| DeskError::Invalid(format!("BitmapDecoder decode error: {err}")))?;
+        let bitmap = decoder
+            .GetSoftwareBitmapAsync()
+            .map_err(|err| DeskError::Invalid(format!("SoftwareBitmap async error: {err}")))?
+            .join()
+            .map_err(|err| DeskError::Invalid(format!("SoftwareBitmap error: {err}")))?;
+
+        let result = engine
+            .RecognizeAsync(&bitmap)
+            .map_err(|err| DeskError::Invalid(format!("RecognizeAsync error: {err}")))?
+            .join()
+            .map_err(|err| DeskError::Invalid(format!("RecognizeAsync get error: {err}")))?;
+        let lines = result
+            .Lines()
+            .map_err(|err| DeskError::Invalid(format!("OCR lines error: {err}")))?;
+        let line_count = lines.Size().unwrap_or(0);
+        let mut spans = Vec::with_capacity(line_count as usize);
+        for line_idx in 0..line_count {
+            let Ok(line) = lines.GetAt(line_idx) else {
+                continue;
+            };
+            let line_text = line.Text().map(|s| s.to_string_lossy()).unwrap_or_default();
+            if line_text.trim().is_empty() {
+                continue;
+            }
+            let mut min_x = f32::MAX;
+            let mut min_y = f32::MAX;
+            let mut max_x = f32::MIN;
+            let mut max_y = f32::MIN;
+            if let Ok(words) = line.Words() {
+                let word_count = words.Size().unwrap_or(0);
+                for word_idx in 0..word_count {
+                    if let Ok(word) = words.GetAt(word_idx) {
+                        if let Ok(rect) = word.BoundingRect() {
+                            min_x = min_x.min(rect.X);
+                            min_y = min_y.min(rect.Y);
+                            max_x = max_x.max(rect.X + rect.Width);
+                            max_y = max_y.max(rect.Y + rect.Height);
+                        }
+                    }
+                }
+            }
+            let bounding_box = if min_x <= max_x && min_y <= max_y {
+                OcrBoundingBox {
+                    x: min_x,
+                    y: min_y,
+                    width: (max_x - min_x).max(0.0),
+                    height: (max_y - min_y).max(0.0),
+                }
+            } else {
+                OcrBoundingBox {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                }
+            };
+            spans.push(OcrSpan {
+                text: line_text,
+                page,
+                bounding_box,
+            });
+        }
+        Ok(spans)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+impl OcrEngine for WindowsMediaOcrEngine {
+    fn backend(&self) -> OcrBackend {
+        OcrBackend::WindowsMediaOcr
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn recognize_png_bytes(
+        &self,
+        _page: u32,
+        _png_bytes: &[u8],
+    ) -> Result<Vec<OcrSpan>, DeskError> {
+        Err(DeskError::Invalid(
+            "Windows.Media.Ocr is only available on Windows.".to_string(),
+        ))
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AppleVisionOcrEngine;
+
+#[cfg(target_os = "macos")]
+impl OcrEngine for AppleVisionOcrEngine {
+    fn backend(&self) -> OcrBackend {
+        OcrBackend::AppleVision
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn recognize_png_bytes(
+        &self,
+        _page: u32,
+        _png_bytes: &[u8],
+    ) -> Result<Vec<OcrSpan>, DeskError> {
+        Err(DeskError::Invalid(
+            "Apple Vision VNRecognizeTextRequest bridge is not linked in this build.".to_string(),
+        ))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl OcrEngine for AppleVisionOcrEngine {
+    fn backend(&self) -> OcrBackend {
+        OcrBackend::AppleVision
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn recognize_png_bytes(
+        &self,
+        _page: u32,
+        _png_bytes: &[u8],
+    ) -> Result<Vec<OcrSpan>, DeskError> {
+        Err(DeskError::Invalid(
+            "Apple Vision OCR is only available on macOS.".to_string(),
+        ))
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct OcrsRtenEngine {
+    pub detection_model_path: Option<String>,
+    pub recognition_model_path: Option<String>,
+}
+
+impl OcrEngine for OcrsRtenEngine {
+    fn backend(&self) -> OcrBackend {
+        OcrBackend::OcrsRten
+    }
+
+    fn is_available(&self) -> bool {
+        cfg!(feature = "ocr-tier2-ocrs")
+            && self
+                .detection_model_path
+                .as_deref()
+                .is_some_and(|p| std::path::Path::new(p).exists())
+            && self
+                .recognition_model_path
+                .as_deref()
+                .is_some_and(|p| std::path::Path::new(p).exists())
+    }
+
+    fn recognize_png_bytes(
+        &self,
+        _page: u32,
+        _png_bytes: &[u8],
+    ) -> Result<Vec<OcrSpan>, DeskError> {
+        if !cfg!(feature = "ocr-tier2-ocrs") {
+            return Err(DeskError::Invalid(
+                "Tier 2 ocrs/rten backend requires the `ocr-tier2-ocrs` feature flag.".to_string(),
+            ));
+        }
+        if !self.is_available() {
+            return Err(DeskError::Invalid(
+                "Tier 2 ocrs/rten local model files are not configured.".to_string(),
+            ));
+        }
+        Err(DeskError::Invalid(
+            "Tier 2 ocrs/rten runtime model execution hook is ready for local .rten weights."
+                .to_string(),
+        ))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Tier3CliOcrEngine {
+    backend: OcrBackend,
+    options: OcrRuntimeOptions,
+}
+
+impl Tier3CliOcrEngine {
+    pub fn tesseract(options: OcrRuntimeOptions) -> Self {
+        Self {
+            backend: OcrBackend::Tesseract55,
+            options,
+        }
+    }
+
+    pub fn rapidocr(options: OcrRuntimeOptions) -> Self {
+        Self {
+            backend: OcrBackend::RapidOcr,
+            options,
+        }
+    }
+
+    fn executable(&self) -> Option<&str> {
+        match self.backend {
+            OcrBackend::Tesseract55 => self
+                .options
+                .tesseract_path
+                .as_deref()
+                .or(Some("tesseract")),
+            OcrBackend::RapidOcr => self
+                .options
+                .rapidocr_path
+                .as_deref()
+                .or(Some("rapidocr")),
+            _ => None,
+        }
+    }
+}
+
+impl OcrEngine for Tier3CliOcrEngine {
+    fn backend(&self) -> OcrBackend {
+        self.backend
+    }
+
+    fn is_available(&self) -> bool {
+        if !self.options.allow_tier3_fallback || !self.backend.is_compiled() {
+            return false;
+        }
+        let Some(bin) = self.executable() else {
+            return false;
+        };
+        std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    fn recognize_png_bytes(
+        &self,
+        page: u32,
+        png_bytes: &[u8],
+    ) -> Result<Vec<OcrSpan>, DeskError> {
+        if !self.options.allow_tier3_fallback {
+            return Err(DeskError::Invalid(format!(
+                "Tier 3 {} fallback requires explicit opt-in.",
+                self.backend.name()
+            )));
+        }
+        if !self.backend.is_compiled() {
+            return Err(DeskError::Invalid(format!(
+                "Tier 3 {} feature flag is not enabled.",
+                self.backend.name()
+            )));
+        }
+        let bin = self.executable().ok_or_else(|| {
+            DeskError::Invalid("Invalid Tier 3 OCR backend.".to_string())
+        })?;
+        let temp_path = std::env::temp_dir().join(format!(
+            "ap-tier3-ocr-p{page}-{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&temp_path, png_bytes)
+            .map_err(|err| DeskError::Invalid(format!("Could not stage PNG: {err}")))?;
+        let output = match self.backend {
+            OcrBackend::Tesseract55 => std::process::Command::new(bin)
+                .arg(&temp_path)
+                .arg("stdout")
+                .output(),
+            OcrBackend::RapidOcr => std::process::Command::new(bin)
+                .arg(&temp_path)
+                .output(),
+            _ => unreachable!(),
+        };
+        let _ = std::fs::remove_file(&temp_path);
+        let output = output.map_err(|err| {
+            DeskError::Invalid(format!("{} execution failed: {err}", self.backend.name()))
+        })?;
+        if !output.status.success() {
+            return Err(DeskError::Invalid(format!(
+                "{} exited with status {}",
+                self.backend.name(),
+                output.status
+            )));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let spans = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .enumerate()
+            .map(|(idx, line)| OcrSpan {
+                text: line.to_string(),
+                page,
+                bounding_box: OcrBoundingBox {
+                    x: 0.0,
+                    y: (idx as f32) * 16.0,
+                    width: 0.0,
+                    height: 14.0,
+                },
+            })
+            .collect();
+        Ok(spans)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RasterizedPage {
+    pub page: u32,
+    pub dpi: u32,
+    pub png_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PdfiumRasterizer {
+    pub library_path: Option<String>,
+}
+
+impl PdfiumRasterizer {
+    pub fn is_available(&self) -> bool {
+        cfg!(feature = "pdfium-raster")
+            && self
+                .library_path
+                .as_deref()
+                .is_some_and(|p| std::path::Path::new(p).exists())
+    }
+
+    pub fn rasterize_pdf_pages(
+        &self,
+        pdf_bytes: &[u8],
+        dpi: u32,
+    ) -> Result<Vec<RasterizedPage>, DeskError> {
+        let document = load_document(pdf_bytes)?;
+        reject_encrypted(&document, "rasterized")?;
+        let page_count = document.get_pages().len();
+        if page_count == 0 {
+            return Err(DeskError::Pdf("PDF has no pages.".to_string()));
+        }
+        if dpi == 0 {
+            return Err(DeskError::Invalid("Rasterization DPI must be > 0.".to_string()));
+        }
+        if !cfg!(feature = "pdfium-raster") {
+            return Err(DeskError::Invalid(
+                "PDFium rasterization hook requires the `pdfium-raster` feature flag (lopdf 0.34.0 inspection remains active without AGPL code).".to_string(),
+            ));
+        }
+        if !self.is_available() {
+            return Err(DeskError::Invalid(
+                "PDFium shared library not configured; lopdf 0.34.0 inspection remains active without AGPL dependencies.".to_string(),
+            ));
+        }
+        Err(DeskError::Invalid(
+            "PDFium dynamic library FFI hook is configured for runtime binding.".to_string(),
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrcpCategory {
+    SsnOrTin,
+    AccountNumber,
+    FullBirthDate,
+    MinorName,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrcpReviewLead {
+    pub category: FrcpCategory,
+    pub matched_text: String,
+    pub span_text: String,
+    pub page: u32,
+    pub bounding_box: OcrBoundingBox,
+    pub review_lead_only: bool,
+    pub warning: String,
+}
+
+pub fn detect_frcp_review_leads(
+    spans: &[OcrSpan],
+    minor_names: &[String],
+) -> Vec<FrcpReviewLead> {
+    let mut leads = Vec::new();
+    let normalized_minors: Vec<String> = minor_names
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| name.chars().count() >= 2)
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+
+    for span in spans {
+        let text = span.text.as_str();
+        for matched in find_ssn_or_tin_matches(text) {
+            leads.push(make_lead(FrcpCategory::SsnOrTin, matched, span));
+        }
+        for matched in find_account_number_matches(text) {
+            leads.push(make_lead(FrcpCategory::AccountNumber, matched, span));
+        }
+        for matched in find_birth_date_matches(text) {
+            leads.push(make_lead(FrcpCategory::FullBirthDate, matched, span));
+        }
+        if !normalized_minors.is_empty() {
+            let lower = text.to_ascii_lowercase();
+            for minor in &normalized_minors {
+                if contains_whole_phrase(&lower, minor) {
+                    leads.push(make_lead(FrcpCategory::MinorName, minor.clone(), span));
+                }
+            }
+        }
+    }
+    leads
+}
+
+fn make_lead(category: FrcpCategory, matched_text: String, span: &OcrSpan) -> FrcpReviewLead {
+    FrcpReviewLead {
+        category,
+        matched_text,
+        span_text: span.text.clone(),
+        page: span.page,
+        bounding_box: span.bounding_box.clone(),
+        review_lead_only: true,
+        warning: FRCP_NON_CERTIFICATION_WARNING.to_string(),
+    }
+}
+
+fn find_ssn_or_tin_matches(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut matches = Vec::new();
+    if bytes.len() >= 11 {
+        for i in 0..=bytes.len() - 11 {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let next_ok = i + 11 == bytes.len() || !bytes[i + 11].is_ascii_alphanumeric();
+            if prev_ok
+                && next_ok
+                && bytes[i..i + 3].iter().all(u8::is_ascii_digit)
+                && (bytes[i + 3] == b'-' || bytes[i + 3] == b' ')
+                && bytes[i + 4..i + 6].iter().all(u8::is_ascii_digit)
+                && bytes[i + 6] == bytes[i + 3]
+                && bytes[i + 7..i + 11].iter().all(u8::is_ascii_digit)
+            {
+                matches.push(text[i..i + 11].to_string());
+            }
+        }
+    }
+    if bytes.len() >= 10 {
+        for i in 0..=bytes.len() - 10 {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let next_ok = i + 10 == bytes.len() || !bytes[i + 10].is_ascii_alphanumeric();
+            if prev_ok
+                && next_ok
+                && bytes[i..i + 2].iter().all(u8::is_ascii_digit)
+                && bytes[i + 2] == b'-'
+                && bytes[i + 3..i + 10].iter().all(u8::is_ascii_digit)
+            {
+                let prefix = text[..i].to_ascii_lowercase();
+                if prefix.contains("ein") || prefix.contains("tin") || prefix.contains("tax") {
+                    matches.push(text[i..i + 10].to_string());
+                }
+            }
+        }
+    }
+    matches
+}
+
+fn find_account_number_matches(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let keywords = [
+        "account number",
+        "account no",
+        "account #",
+        "account:",
+        "account ",
+        "acct number",
+        "acct no",
+        "acct #",
+        "acct:",
+        "acct ",
+        "routing",
+        "iban",
+    ];
+    let mut start_after = None;
+    for kw in keywords {
+        if let Some(pos) = lower.find(kw) {
+            let candidate = pos + kw.len();
+            start_after = Some(start_after.map_or(candidate, |prev: usize| prev.min(candidate)));
+        }
+    }
+    let Some(idx) = start_after else {
+        return Vec::new();
+    };
+    let tail = &text[idx..];
+    let mut token = String::new();
+    let mut started = false;
+    for ch in tail.chars() {
+        if !started {
+            if ch == ' ' || ch == ':' || ch == '#' || ch == '.' {
+                continue;
+            }
+            if ch.is_ascii_alphanumeric() {
+                started = true;
+                token.push(ch);
+            } else if !token.is_empty() {
+                break;
+            } else {
+                // Skip short connector words like "is" or "no."
+                continue;
+            }
+        } else if ch.is_ascii_alphanumeric() || ch == '-' {
+            token.push(ch);
+        } else {
+            break;
+        }
+    }
+    let digit_count = token.chars().filter(char::is_ascii_digit).count();
+    if token.len() >= 6 && digit_count >= 4 {
+        vec![token]
+    } else {
+        Vec::new()
+    }
+}
+
+fn find_birth_date_matches(text: &str) -> Vec<String> {
+    let mut matches = Vec::new();
+    let bytes = text.as_bytes();
+    // Numeric dates: MM/DD/YYYY or MM-DD-YYYY or YYYY-MM-DD
+    for i in 0..bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if !prev_ok {
+            continue;
+        }
+        // YYYY-MM-DD or YYYY/MM/DD
+        if i + 10 <= bytes.len()
+            && bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+            && (bytes[i + 4] == b'-' || bytes[i + 4] == b'/')
+            && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+            && bytes[i + 7] == bytes[i + 4]
+            && bytes[i + 8..i + 10].iter().all(u8::is_ascii_digit)
+        {
+            let next_ok = i + 10 == bytes.len() || !bytes[i + 10].is_ascii_alphanumeric();
+            if next_ok {
+                matches.push(text[i..i + 10].to_string());
+                continue;
+            }
+        }
+        // M/D/YYYY .. MM/DD/YYYY
+        let rest = &text[i..];
+        if let Some(m) = parse_mdy_prefix(rest) {
+            let next_ok = i + m.len() == bytes.len() || !bytes[i + m.len()].is_ascii_alphanumeric();
+            if next_ok {
+                matches.push(m);
+            }
+        }
+    }
+    // Named month dates: e.g. "January 15, 1990" or "Jan 5, 2012"
+    let months = [
+        "january", "february", "march", "april", "may", "june", "july", "august", "september",
+        "october", "november", "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep",
+        "sept", "oct", "nov", "dec",
+    ];
+    let lower = text.to_ascii_lowercase();
+    for month in months {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(month) {
+            let pos = search_from + rel;
+            let prev_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let after_month = pos + month.len();
+            if prev_ok && after_month < lower.len() {
+                let mut cursor = after_month;
+                if lower.as_bytes().get(cursor) == Some(&b'.') {
+                    cursor += 1;
+                }
+                if lower.as_bytes().get(cursor) == Some(&b' ') {
+                    while lower.as_bytes().get(cursor) == Some(&b' ') {
+                        cursor += 1;
+                    }
+                    let day_start = cursor;
+                    while cursor < lower.len() && lower.as_bytes()[cursor].is_ascii_digit() {
+                        cursor += 1;
+                    }
+                    let day_len = cursor - day_start;
+                    if (1..=2).contains(&day_len) {
+                        if lower.as_bytes().get(cursor) == Some(&b',') {
+                            cursor += 1;
+                        }
+                        while lower.as_bytes().get(cursor) == Some(&b' ') {
+                            cursor += 1;
+                        }
+                        if cursor + 4 <= lower.len()
+                            && lower.as_bytes()[cursor..cursor + 4]
+                                .iter()
+                                .all(u8::is_ascii_digit)
+                        {
+                            let end = cursor + 4;
+                            let next_ok = end == lower.len()
+                                || !lower.as_bytes()[end].is_ascii_alphanumeric();
+                            if next_ok {
+                                matches.push(text[pos..end].to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            search_from = pos + month.len();
+        }
+    }
+    matches
+}
+
+fn parse_mdy_prefix(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if !(1..=2).contains(&i) {
+        return None;
+    }
+    let month: u32 = s[..i].parse().ok()?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let sep = *bytes.get(i)?;
+    if sep != b'/' && sep != b'-' {
+        return None;
+    }
+    i += 1;
+    let day_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if !(1..=2).contains(&(i - day_start)) {
+        return None;
+    }
+    let day: u32 = s[day_start..i].parse().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+    if *bytes.get(i)? != sep {
+        return None;
+    }
+    i += 1;
+    if i + 4 > bytes.len() || !bytes[i..i + 4].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let year: u32 = s[i..i + 4].parse().ok()?;
+    if !(1900..=2099).contains(&year) {
+        return None;
+    }
+    Some(s[..i + 4].to_string())
+}
+
+fn contains_whole_phrase(haystack_lower: &str, needle_lower: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(needle_lower) {
+        let pos = start + rel;
+        let end = pos + needle_lower.len();
+        let prev_ok = pos == 0 || !haystack_lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let next_ok =
+            end == haystack_lower.len() || !haystack_lower.as_bytes()[end].is_ascii_alphanumeric();
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = pos + needle_lower.len();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -132,20 +132,30 @@ def test_construction_closeout_binders_page_contract():
     assert 'href="https://checkout.stripe.com/' not in text
 
 
-def test_checkout_links_wires_vertical_constants_without_invented_urls():
+def test_checkout_links_wires_vertical_constants_with_verified_urls():
     text = CHECKOUT_JS.read_text(encoding="utf-8")
+    assert_clean_prose(text, check_parentheticals=False)
     assert "insuranceClaimPackets:" in text
     assert "constructionCloseoutBinders:" in text
     assert "btn-insurance-standard" in text
     assert "btn-insurance-desk" in text
     assert "btn-construction-standard" in text
     assert "btn-construction-desk" in text
-    assert 'standardUrl: ""' in text
-    assert 'deskUrl: ""' in text
+    assert 'standardUrl: "https://buy.stripe.com/9B628t5KYbeJ8ePb5FejK02"' in text
+    assert 'deskUrl: "https://buy.stripe.com/00w7sN8Xa6Yt66HgpZejK03"' in text
+    assert 'standardUrl: "https://buy.stripe.com/14A7sN8Xa82xamX2z9ejK04"' in text
+    assert 'deskUrl: "https://buy.stripe.com/cNibJ3fly3Mh2UvflVejK05"' in text
+    assert 'standardPriceId: "price_1UtCg4PVFewIXhzNU2TVugjZ"' in text
+    assert 'deskPriceId: "price_1UtCg4PVFewIXhzNIrfOQ7Mn"' in text
+    assert 'standardPriceId: "price_1UtCg5PVFewIXhzNXdCQ7NgC"' in text
+    assert 'deskPriceId: "price_1UtCg5PVFewIXhzNFxeWQzlk"' in text
+    assert '"buy.stripe.com": true' in text
+    assert "function confirmedUrl(" in text
     # Existing verified live Stripe URLs remain intact for Seat and Firm Pack.
     assert "https://buy.stripe.com/8x2eVfehu4Ql0Mn6PpejK00" in text
     assert "https://buy.stripe.com/dRm6oJa1e3Mh52DddNejK01" in text
     assert 'author: "Alan Woodyard"' in text
+    assert REQUIRED_ATTRIBUTION in text
 
 
 def test_styles_include_vertical_landing_classes():
